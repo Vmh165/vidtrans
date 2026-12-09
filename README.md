@@ -1,22 +1,23 @@
-# AI Video Translator (`dichvid`)
+# AI Video Translator (`VidTrans` / `dichvid`)
 
 ## Giới thiệu phần mềm
 
-`dichvid` là ứng dụng desktop trên Windows viết bằng Python, tự động chuyển ngữ video tiếng Trung sang thuyết minh tiếng Việt: nhận diện giọng nói bằng **OpenAI Whisper**, dịch văn bản bằng **Google Translate** (`googletrans`), sinh giọng đọc tiếng Việt bằng **Microsoft Edge TTS** (`edge-tts`) và ghép âm thanh vào video gốc bằng **MoviePy**.
+`VidTrans` (`dichvid`) là ứng dụng desktop trên Windows viết bằng Python, tự động chuyển ngữ video tiếng Trung sang thuyết minh và phụ đề tiếng Việt: nhận diện giọng nói bằng **OpenAI Whisper**, dịch văn bản từng câu độc lập bằng **Google Translate** (`googletrans`), sinh giọng đọc tiếng Việt bằng **Microsoft Edge TTS** (`edge-tts`) và ghép âm thanh vào video gốc bằng **MoviePy** kèm xuất phụ đề `.srt`.
 
 ## Mục đích sử dụng
 
-- Hỗ trợ dịch nhanh video tiếng Trung (`.mp4`, `.avi`, `.mkv`, `.mov`) sang video có lồng tiếng Việt.
-- Tự động căn chỉnh thời gian phát giọng đọc tiếng Việt để hạn chế đọc đè câu, đồng thời giữ lại âm thanh gốc ở mức âm lượng nhỏ (15%).
+- Hỗ trợ dịch nhanh video tiếng Trung (`.mp4`, `.avi`, `.mkv`, `.mov`) sang video MP4 có lồng tiếng Việt và file phụ đề `.srt`.
+- Tự động căn chỉnh thời gian phát giọng đọc tiếng Việt để tránh đọc đè câu, đồng thời giữ lại âm thanh gốc ở mức âm lượng nhỏ hơn (mặc định 15%).
 
 ## Các chức năng hiện có
 
-- Giao diện desktop nền tối (`customtkinter`) với chọn file video, thanh tiến trình (`%`), hộp nhật ký thời gian thực và nút thoát.
-- Nhận diện giọng nói tiếng Trung (`language="zh"`) bằng Whisper model `small`.
-- Dịch hàng loạt các đoạn thoại từ `zh-cn` sang `vi`.
-- Sinh file âm thanh `.mp3` từng câu với giọng `vi-VN-NamMinhNeural` (tốc độ `+20%`, thử lại tối đa 5 lần khi lỗi mạng).
-- Trộn âm thanh và xuất video kết quả dạng `DICH_<tên_video>.mp4` vào thư mục `KET_QUA/`.
-- Tự động xóa file tạm (`tiengviet.txt`, `sub_vi.srt`, thư mục `voiceover_pro/`) sau khi hoàn tất.
+- Giao diện desktop nền tối (`customtkinter`) cập nhật thread-safe qua `self.after(0, ...)`, khóa nút khi đang xử lý để tránh chạy trùng.
+- Nhận diện giọng nói tiếng Trung (`language="zh"`, `condition_on_previous_text=False`) bằng Whisper model `small`, lọc bỏ đoạn rỗng.
+- Dịch độc lập từng câu thoại (`zh-cn` → `vi`) kèm cơ chế retry và bảng log đối chiếu 1-1 (`STT | Tiếng Trung | Tiếng Việt | Trạng thái`).
+- Sinh file âm thanh `.mp3` từng câu với giọng `vi-VN-NamMinhNeural` (tùy chỉnh tốc độ `-50%` đến `+100%`, mặc định `+20%`).
+- Trộn âm thanh với tùy chỉnh âm lượng giọng thuyết minh (`10%`–`200%`, mặc định `100%`) và âm lượng gốc (`0%`–`100%`, mặc định `15%`), tái sử dụng `segments` từ lần chạy Whisper đầu tiên.
+- Xuất đồng thời video `KET_QUA/DICH_<tên_video>.mp4` và phụ đề `KET_QUA/DICH_<tên_video>.srt` (UTF-8).
+- Tự động xóa file tạm (`tiengviet.txt`, `voiceover_pro/`) trong `finally`.
 
 ## Công nghệ sử dụng
 
@@ -28,44 +29,18 @@
 - **Xử lý video/audio:** `moviepy==1.0.3`, `imageio==2.37.3`, `ffmpeg.exe` / `ffprobe.exe`
 - **Đóng gói:** `pyinstaller==6.20.0` (`App_dich_vid.spec`)
 
-## Hướng dẫn cài đặt
+## Hướng dẫn cài đặt & chạy
 
-1. Tạo và kích hoạt môi trường ảo Python:
+1. Kích hoạt môi trường ảo `.venv` và cài thư viện từ `requirements.txt`.
+2. Đặt `ffmpeg.exe` và `ffprobe.exe` tại thư mục gốc dự án (cùng cấp `App_dich_vid.py`) hoặc trong `PATH`.
+3. Chạy ứng dụng:
    ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
+   .\.venv\Scripts\python.exe App_dich_vid.py
    ```
-2. Cài đặt các thư viện phụ thuộc:
+4. Chạy bộ kiểm thử đơn vị (`unittest`, dùng mock không phụ thuộc mạng):
    ```powershell
-   pip install -r requirements.txt
+   .\.venv\Scripts\python.exe -m unittest discover -s tests -v
    ```
-3. Cài đặt **FFmpeg** cho Windows:
-   - Đặt `ffmpeg.exe` và `ffprobe.exe` trực tiếp tại thư mục gốc dự án (cùng cấp với `App_dich_vid.py`), hoặc thêm vào biến môi trường `PATH` hệ thống.
-
-## Hướng dẫn chạy
-
-```powershell
-python App_dich_vid.py
-```
-
-Hoặc chạy script thử nghiệm trích xuất phụ đề tiếng Trung (yêu cầu có file `inputvid.mp4` ở thư mục gốc):
-
-```powershell
-python main.py
-```
-
-## Cấu hình cần thiết
-
-- Kết nối Internet (bắt buộc cho `googletrans` và `edge-tts`, cũng như tải model Whisper lần đầu).
-- `ffmpeg.exe` và `ffprobe.exe` khả dụng trong thư mục dự án hoặc `PATH`.
-- Không sử dụng file `.env` hay API key trả phí nào trong phiên bản hiện tại.
-
-## Hướng dẫn sử dụng cơ bản
-
-1. Mở ứng dụng bằng `python App_dich_vid.py`.
-2. Nhấn **📁 CHỌN VIDEO GỐC** để chọn file video (`.mp4`, `.avi`, `.mkv`, `.mov`).
-3. Nhấn **🚀 BẮT ĐẦU DỊCH** và theo dõi tiến trình tại thanh `%` và khung nhật ký.
-4. Sau khi hoàn thành, nhận video kết quả trong thư mục `KET_QUA/`.
 
 ## Tài liệu kỹ thuật (`docs/`)
 
