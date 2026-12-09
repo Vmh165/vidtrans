@@ -1,7 +1,10 @@
+import json
 import os
 import shutil
 import threading
 import time
+import urllib.parse
+import urllib.request
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 import whisper
@@ -9,10 +12,13 @@ from googletrans import Translator
 
 import voice
 import ghepvid
+import pipeline_state
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in os.environ.get("PATH", ""):
     os.environ["PATH"] = APP_DIR + os.pathsep + os.environ.get("PATH", "")
+
+WORK_ROOT = os.path.join(APP_DIR, "work")
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -30,6 +36,205 @@ def filter_valid_segments(segments: list) -> list:
     return valid
 
 
+def retry_uncertain_segments(
+    video_path: str,
+    model,
+    state: dict,
+    padding_seconds: float = 0.4,
+    log_callback=None,
+) -> int:
+    """Nhận diện lại có chọn lọc các phân đoạn Whisper không chắc chắn bằng audio padding."""
+    uncertain = [s for s in state.get("segments", []) if s.get("needs_review")]
+    if not uncertain:
+        return 0
+
+    def emit(msg: str):
+        if log_callback:
+            log_callback(msg)
+
+    emit(f"🔍 Phát hiện {len(uncertain)} đoạn không chắc chắn, đang kiểm tra lại có chọn lọc...")
+    try:
+        full_audio = whisper.load_audio(video_path)
+    except Exception as exc:
+        emit(f"⚠️ Không thể nạp audio để nhận diện lại: {exc}")
+        return 0
+
+    sr = 16000
+    retried_ok = 0
+
+    for seg in uncertain:
+        idx = seg["index"]
+        start_sample = max(0, int((float(seg["start"]) - padding_seconds) * sr))
+        end_sample = min(len(full_audio), int((float(seg["end"]) + padding_seconds) * sr))
+        if end_sample <= start_sample:
+            continue
+
+        audio_slice = full_audio[start_sample:end_sample]
+        try:
+            res = model.transcribe(
+                audio_slice,
+                fp16=False,
+                language="zh",
+                beam_size=5,
+                best_of=5,
+                condition_on_previous_text=True,
+            )
+            sub_segs = filter_valid_segments(res.get("segments", []))
+            if not sub_segs:
+                continue
+
+            combined_text = " ".join(s["text"] for s in sub_segs).strip()
+            avg_lp = sum(float(s.get("avg_logprob", -2.0)) for s in sub_segs) / len(sub_segs)
+
+            if combined_text and avg_lp > float(seg.get("avg_logprob", -2.0)):
+                seg["origin"] = combined_text
+                seg["avg_logprob"] = avg_lp
+                seg["stt_status"] = "retried_ok"
+                if avg_lp >= -1.0:
+                    seg["needs_review"] = False
+                retried_ok += 1
+                emit(f"✅ Đã cải thiện nhận diện câu {idx}: '{combined_text}' (logprob={avg_lp:.2f})")
+            else:
+                emit(f"⚠️ Câu {idx} vẫn cần người dùng kiểm tra ({seg.get('review_reason', '')}).")
+        except Exception as exc:
+            emit(f"⚠️ Lỗi khi nhận diện lại câu {idx}: {exc}")
+
+    return retried_ok
+
+
+def _contains_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in str(text))
+
+
+def _translate_via_google_gtx(text: str, src: str = "auto", dest: str = "vi") -> str:
+    """Fallback miễn phí qua endpoint Google Translate gtx khi googletrans trả về nguyên văn tiếng Trung."""
+    sl = "zh-CN" if src.lower() in ("zh-cn", "zh") else ("zh-TW" if src.lower() == "zh-tw" else "auto")
+    q = urllib.parse.quote(text)
+    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl={dest}&dt=t&q={q}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise RuntimeError(f"Google GTX HTTP {resp.status}")
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        raise ValueError("Phản hồi Google GTX không đúng định dạng mong đợi")
+    parts = [part[0] for part in data[0] if isinstance(part, list) and part and part[0]]
+    return " ".join("".join(parts).splitlines()).strip()
+
+
+def _translate_single(translator, text: str, src: str, dest: str, max_retries: int, retry_delay: float) -> str:
+    last_error = None
+    is_default_googletrans = isinstance(translator, Translator)
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            res = translator.translate(text, src=src, dest=dest)
+            candidate = getattr(res, "text", None)
+            if candidate is not None:
+                normalized = " ".join(str(candidate).splitlines()).strip()
+                if normalized and not (normalized == text and _contains_cjk(text)):
+                    return normalized
+            if is_default_googletrans:
+                gtx_text = _translate_via_google_gtx(text, src=src, dest=dest)
+                if gtx_text and not (gtx_text == text and _contains_cjk(text)):
+                    return gtx_text
+            last_error = ValueError("Kết quả dịch rỗng hoặc vẫn còn nguyên tiếng Trung chưa được dịch")
+        except Exception as exc:
+            if is_default_googletrans:
+                try:
+                    gtx_text = _translate_via_google_gtx(text, src=src, dest=dest)
+                    if gtx_text and not (gtx_text == text and _contains_cjk(text)):
+                        return gtx_text
+                except Exception:
+                    pass
+            last_error = exc
+
+        if attempt < max_retries:
+            time.sleep(retry_delay * attempt)
+
+    raise RuntimeError(str(last_error))
+
+
+def translate_state_segments(
+    state: dict,
+    translator=None,
+    src: str = "zh-cn",
+    dest: str = "vi",
+    max_retries: int = 3,
+    retry_delay: float = 0.8,
+    request_delay: float = 0.2,
+    save_state_callback=None,
+    progress_callback=None,
+    log_callback=None,
+) -> list:
+    """Dịch có ngữ cảnh nhẹ cho câu ngắn, bảo toàn quan hệ 1-1 và hỗ trợ phục hồi các câu lỗi."""
+    segs = state.get("segments", [])
+    if not segs:
+        raise ValueError("Không tìm thấy lời thoại tiếng Trung hợp lệ trong video.")
+
+    if translator is None:
+        translator = Translator()
+
+    total = len(segs)
+
+    def emit(msg: str):
+        if log_callback:
+            log_callback(msg)
+
+    emit("STT | Nội dung tiếng Trung | Nội dung tiếng Việt | Trạng thái")
+    emit("-" * 72)
+
+    for i, seg in enumerate(segs):
+        idx = seg["index"]
+        origin_text = seg["origin"]
+
+        if seg.get("translate_status") == "ok" and seg.get("translated", "").strip():
+            emit(f"{idx} | {origin_text} | {seg['translated']} | GIỮ NGUYÊN (OK)")
+            if progress_callback:
+                progress_callback(idx, total)
+            continue
+
+        translated_text = ""
+        # Thử dịch kèm ngữ cảnh câu trước/sau cho câu ngắn nếu giữ nguyên được cấu trúc 3 dòng
+        if len(origin_text) <= 6 and 0 < i < total - 1:
+            ctx_input = f"{segs[i - 1]['origin']}\n{origin_text}\n{segs[i + 1]['origin']}"
+            try:
+                res = translator.translate(ctx_input, src=src, dest=dest)
+                raw_ctx = getattr(res, "text", "") or ""
+                ctx_lines = [ln.strip() for ln in str(raw_ctx).splitlines() if ln.strip()]
+                if len(ctx_lines) == 3:
+                    translated_text = ctx_lines[1]
+            except Exception:
+                translated_text = ""
+
+        try:
+            if not translated_text:
+                translated_text = _translate_single(
+                    translator, origin_text, src=src, dest=dest, max_retries=max_retries, retry_delay=retry_delay
+                )
+            seg["translated"] = translated_text
+            seg["translate_status"] = "ok"
+            seg["translate_error"] = ""
+            if save_state_callback:
+                save_state_callback()
+            emit(f"{idx} | {origin_text} | {translated_text} | OK")
+        except Exception as exc:
+            seg["translate_status"] = "failed"
+            seg["translate_error"] = str(exc)
+            if save_state_callback:
+                save_state_callback()
+            emit(f"{idx} | {origin_text} | [LỖI] | THẤT BẠI ({exc})")
+            raise RuntimeError(f"Dịch thất bại tại câu {idx}: '{origin_text}' ({exc})")
+
+        if progress_callback:
+            progress_callback(idx, total)
+
+        if idx < total and request_delay > 0:
+            time.sleep(request_delay)
+
+    return segs
+
+
 def translate_segments(
     segments: list,
     translator=None,
@@ -41,65 +246,34 @@ def translate_segments(
     progress_callback=None,
     log_callback=None,
 ):
-    """Dịch độc lập từng phân đoạn tiếng Trung sang tiếng Việt với retry và đối chiếu 1-1."""
+    """API tương thích ngược phục vụ dịch danh sách segments thuần."""
     valid_segments = filter_valid_segments(segments)
     if not valid_segments:
         raise ValueError("Không tìm thấy lời thoại tiếng Trung hợp lệ trong video.")
 
-    if translator is None:
-        translator = Translator()
-
-    records = []
-    total = len(valid_segments)
-
-    def emit(msg: str):
-        if log_callback:
-            log_callback(msg)
-
-    emit("STT | Nội dung tiếng Trung | Nội dung tiếng Việt | Trạng thái")
-    emit("-" * 72)
-
-    for idx, seg in enumerate(valid_segments, start=1):
-        origin_text = seg["text"]
-        translated_text = ""
-        last_error = None
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                res = translator.translate(origin_text, src=src, dest=dest)
-                candidate = getattr(res, "text", None)
-                if candidate is not None:
-                    normalized = " ".join(str(candidate).splitlines()).strip()
-                    if normalized:
-                        translated_text = normalized
-                        break
-                last_error = ValueError("Kết quả dịch rỗng hoặc không hợp lệ")
-            except Exception as exc:
-                last_error = exc
-
-            if attempt < max_retries:
-                time.sleep(retry_delay * attempt)
-
-        if not translated_text:
-            emit(f"{idx} | {origin_text} | [LỖI] | THẤT BẠI ({last_error})")
-            raise RuntimeError(f"Dịch thất bại tại câu {idx}: '{origin_text}' ({last_error})")
-
-        records.append({
-            "stt": idx,
-            "start": float(seg.get("start", 0.0)),
-            "end": float(seg.get("end", 0.0)),
-            "origin": origin_text,
-            "translated": translated_text,
+    temp_state = pipeline_state.create_initial_state("memory_video.mp4", ".", valid_segments)
+    translate_state_segments(
+        temp_state,
+        translator=translator,
+        src=src,
+        dest=dest,
+        max_retries=max_retries,
+        retry_delay=retry_delay,
+        request_delay=request_delay,
+        progress_callback=progress_callback,
+        log_callback=log_callback,
+    )
+    records = [
+        {
+            "stt": s["index"],
+            "start": s["start"],
+            "end": s["end"],
+            "origin": s["origin"],
+            "translated": s["translated"],
             "status": "OK",
-        })
-        emit(f"{idx} | {origin_text} | {translated_text} | OK")
-
-        if progress_callback:
-            progress_callback(idx, total)
-
-        if idx < total and request_delay > 0:
-            time.sleep(request_delay)
-
+        }
+        for s in temp_state["segments"]
+    ]
     return valid_segments, records
 
 
@@ -113,8 +287,8 @@ class AppTranslator(ctk.CTk):
         self.output_dir = os.path.join(APP_DIR, "KET_QUA")
 
         self.title("AI Video Translator (VidTrans)")
-        self.geometry("800x780")
-        self.minsize(650, 680)
+        self.geometry("820x820")
+        self.minsize(680, 700)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.grid_columnconfigure(0, weight=1)
@@ -122,45 +296,58 @@ class AppTranslator(ctk.CTk):
 
         # 1. TIÊU ĐỀ
         self.header_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.header_frame.grid(row=0, column=0, pady=(16, 8), sticky="nsew")
+        self.header_frame.grid(row=0, column=0, pady=(14, 6), sticky="nsew")
         self.header = ctk.CTkLabel(self.header_frame, text="AI VIDEO TRANSLATOR", font=("Segoe UI", 24, "bold"))
         self.header.pack()
         self.sub_header = ctk.CTkLabel(
             self.header_frame,
-            text="Dịch video tiếng Trung sang thuyết minh & phụ đề tiếng Việt (.srt)",
-            font=("Segoe UI", 13),
+            text="Dịch video tiếng Trung sang thuyết minh & phụ đề tiếng Việt (.srt) — Bảo toàn dữ liệu & Phục hồi lỗi",
+            font=("Segoe UI", 12),
             text_color="gray",
         )
         self.sub_header.pack()
 
         # 2. KHU VỰC ĐIỀU KHIỂN CHÍNH
         self.control_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.control_frame.grid(row=1, column=0, padx=40, pady=8, sticky="nsew")
+        self.control_frame.grid(row=1, column=0, padx=40, pady=6, sticky="nsew")
         self.control_frame.columnconfigure(0, weight=1)
         self.control_frame.columnconfigure(1, weight=1)
+        self.control_frame.columnconfigure(2, weight=1)
 
         self.btn_select = ctk.CTkButton(
             self.control_frame,
             text="📁 CHỌN VIDEO GỐC",
             command=self.select_video,
-            height=46,
-            font=("Segoe UI", 14, "bold"),
+            height=44,
+            font=("Segoe UI", 13, "bold"),
             fg_color="#3498db",
             corner_radius=12,
         )
-        self.btn_select.grid(row=0, column=0, padx=10, sticky="ew")
+        self.btn_select.grid(row=0, column=0, padx=6, sticky="ew")
 
         self.btn_start = ctk.CTkButton(
             self.control_frame,
-            text="🚀 BẮT ĐẦU DỊCH",
+            text="🚀 BẮT ĐẦU / TIẾP TỤC",
             command=self.start_thread,
             state="disabled",
-            height=46,
-            font=("Segoe UI", 14, "bold"),
+            height=44,
+            font=("Segoe UI", 13, "bold"),
             fg_color="#555555",
             corner_radius=12,
         )
-        self.btn_start.grid(row=0, column=1, padx=10, sticky="ew")
+        self.btn_start.grid(row=0, column=1, padx=6, sticky="ew")
+
+        self.btn_clean = ctk.CTkButton(
+            self.control_frame,
+            text="🧹 DỌN DỮ LIỆU TẠM",
+            command=self.cleanup_selected_work,
+            state="disabled",
+            height=44,
+            font=("Segoe UI", 13, "bold"),
+            fg_color="#7f8c8d",
+            corner_radius=12,
+        )
+        self.btn_clean.grid(row=0, column=2, padx=6, sticky="ew")
 
         self.path_label = ctk.CTkLabel(
             self,
@@ -175,7 +362,6 @@ class AppTranslator(ctk.CTk):
         self.settings_frame.grid(row=3, column=0, padx=40, pady=6, sticky="ew")
         self.settings_frame.columnconfigure(1, weight=1)
 
-        # Tốc độ giọng đọc (-50% đến +100%)
         self.rate_var = ctk.IntVar(value=voice.DEFAULT_RATE_PERCENT)
         ctk.CTkLabel(self.settings_frame, text="Tốc độ giọng đọc:", font=("Segoe UI", 12)).grid(
             row=0, column=0, padx=(15, 10), pady=6, sticky="w"
@@ -194,7 +380,6 @@ class AppTranslator(ctk.CTk):
         )
         self.rate_value_label.grid(row=0, column=2, padx=(5, 15), pady=6)
 
-        # Âm lượng giọng thuyết minh (10% đến 200%)
         self.voice_vol_var = ctk.DoubleVar(value=ghepvid.DEFAULT_VOICE_VOLUME)
         ctk.CTkLabel(self.settings_frame, text="Âm lượng thuyết minh:", font=("Segoe UI", 12)).grid(
             row=1, column=0, padx=(15, 10), pady=6, sticky="w"
@@ -213,7 +398,6 @@ class AppTranslator(ctk.CTk):
         )
         self.voice_vol_label.grid(row=1, column=2, padx=(5, 15), pady=6)
 
-        # Âm lượng âm thanh gốc (0% đến 100%)
         self.bg_vol_var = ctk.DoubleVar(value=ghepvid.DEFAULT_BG_VOLUME)
         ctk.CTkLabel(self.settings_frame, text="Âm lượng âm thanh gốc:", font=("Segoe UI", 12)).grid(
             row=2, column=0, padx=(15, 10), pady=6, sticky="w"
@@ -302,7 +486,6 @@ class AppTranslator(ctk.CTk):
         self.destroy()
 
     def safe_ui(self, func, *args, **kwargs):
-        """Đưa mọi thao tác cập nhật giao diện về main thread an toàn."""
         if self._is_closing:
             return
         try:
@@ -319,6 +502,24 @@ class AppTranslator(ctk.CTk):
         except Exception:
             return
         func(*args, **kwargs)
+
+    def ask_yesno_blocking(self, title: str, message: str) -> bool:
+        """Hỏi xác nhận người dùng từ worker thread thông qua main thread."""
+        if self._is_closing:
+            return False
+        event = threading.Event()
+        result = [False]
+
+        def _ask():
+            try:
+                if not self._is_closing and self.winfo_exists():
+                    result[0] = messagebox.askyesno(title, message)
+            finally:
+                event.set()
+
+        self.safe_ui(_ask)
+        event.wait()
+        return result[0]
 
     def update_progress(self, val: float, percent_text: str):
         self.safe_ui(self._apply_progress, val, percent_text)
@@ -348,8 +549,10 @@ class AppTranslator(ctk.CTk):
         self.btn_select.configure(state=state)
         if enabled and self.selected_video:
             self.btn_start.configure(state="normal", fg_color="#2ecc71")
+            self.btn_clean.configure(state="normal", fg_color="#d35400")
         else:
             self.btn_start.configure(state="disabled", fg_color="#555555")
+            self.btn_clean.configure(state="disabled", fg_color="#7f8c8d")
         self.rate_slider.configure(state=state)
         self.voice_vol_slider.configure(state=state)
         self.bg_vol_slider.configure(state=state)
@@ -361,16 +564,29 @@ class AppTranslator(ctk.CTk):
         if path:
             self.selected_video = path
             self.path_label.configure(text=f"Đã nạp: {os.path.basename(path)}", text_color="white")
-            self.btn_start.configure(state="normal", fg_color="#2ecc71")
-            self._apply_log(f"Đã chọn video: {path}")
+            self._set_controls_state(True)
+            work_dir = pipeline_state.get_video_work_dir(WORK_ROOT, path)
+            state_path = os.path.join(work_dir, "state.json")
+            if os.path.exists(state_path):
+                self._apply_log(f"🔄 Phát hiện dữ liệu phiên trước cho video này tại: {work_dir}")
+            else:
+                self._apply_log(f"Đã chọn video: {path}")
 
-    def cleanup_temp(self, temp_txt: str, temp_voice_dir: str):
-        self.log("🧹 Đang dọn dẹp các file tạm...")
-        if os.path.exists(temp_txt):
-            os.remove(temp_txt)
-        if os.path.exists(temp_voice_dir):
-            shutil.rmtree(temp_voice_dir)
-        self.log("✅ Hệ thống đã sạch sẽ.")
+    def cleanup_selected_work(self):
+        """Chỉ xóa dữ liệu trung gian khi người dùng chủ động yêu cầu và xác nhận."""
+        if self.is_processing or not self.selected_video:
+            return
+        work_dir = pipeline_state.get_video_work_dir(WORK_ROOT, self.selected_video)
+        if not os.path.exists(work_dir):
+            messagebox.showinfo("Thông báo", "Chưa có dữ liệu trung gian nào cho video này.")
+            return
+        confirmed = messagebox.askyesno(
+            "Xác nhận xóa dữ liệu tạm",
+            f"Bạn có chắc muốn xóa toàn bộ dữ liệu trung gian (tiengviet.txt, MP3, state.json) tại:\n{work_dir}?",
+        )
+        if confirmed:
+            shutil.rmtree(work_dir)
+            self._apply_log(f"🧹 Đã xóa dữ liệu trung gian theo yêu cầu: {work_dir}")
 
     def start_thread(self):
         if self.is_processing or not self.selected_video:
@@ -388,59 +604,98 @@ class AppTranslator(ctk.CTk):
             daemon=True,
         ).start()
 
+    def _log_processing_report(self, report: dict):
+        self.log("=" * 55)
+        self.log("📊 BÁO CÁO XỬ LÝ:")
+        self.log(f"- Tổng số segment Whisper: {report['total_segments']}")
+        self.log(
+            f"- Dịch: {report['translate_succeeded']}/{report['total_segments']} thành công"
+            + (f" | Lỗi câu: {report['translate_failed_indices']}" if report["translate_failed_indices"] else "")
+        )
+        self.log(
+            f"- TTS: {report['tts_succeeded']}/{report['total_segments']} thành công"
+            + (f" | Lỗi câu: {report['tts_failed_indices']}" if report["tts_failed_indices"] else "")
+        )
+        if report["review_segments"]:
+            review_idx = [r["index"] for r in report["review_segments"]]
+            self.log(f"- Segment cần kiểm tra lại: {review_idx}")
+        else:
+            self.log("- Segment cần kiểm tra lại: Không có")
+        self.log(f"- Xuất MP4: {'Thành công' if report['mp4_exported'] else 'Chưa xuất'} {report['mp4_path']}")
+        self.log(f"- Xuất SRT: {'Thành công' if report['srt_exported'] else 'Chưa xuất'} {report['srt_path']}")
+        self.log(f"- Dữ liệu trung gian (được bảo toàn): {report['work_dir']}")
+        self.log("=" * 55)
+
     def full_process_logic(self, video_path: str, rate_percent: int, voice_volume: float, bg_volume: float):
-        temp_txt = os.path.join(APP_DIR, "tiengviet.txt")
-        temp_voice_dir = os.path.join(APP_DIR, "voiceover_pro")
+        work_dir = pipeline_state.get_video_work_dir(WORK_ROOT, video_path)
+        os.makedirs(work_dir, exist_ok=True)
+        state_path = os.path.join(work_dir, "state.json")
+        temp_txt = os.path.join(work_dir, "tiengviet.txt")
+        temp_voice_dir = os.path.join(work_dir, "voiceover_pro")
+
+        state = pipeline_state.load_state(state_path)
+        mp4_path = ""
+        srt_dest = ""
+
+        def save_now():
+            if state is not None:
+                pipeline_state.save_state(state, state_path)
 
         try:
             self.update_progress(0, "0%")
 
-            # BƯỚC 1: KHỞI ĐỘNG & NHẬN DẠNG WHISPER
-            self.set_status("Đang nhận dạng...")
-            self.log("Đang khởi động Whisper AI (Bản small)...")
-            self.update_progress(0.1, "10%")
-            model = whisper.load_model("small")
+            # BƯỚC 1: NHẬN DẠNG WHISPER (HOẶC PHỤC HỒI TỪ STATE.JSON)
+            if state is None or not state.get("segments"):
+                self.set_status("Đang nhận dạng...")
+                self.log("Đang khởi động Whisper AI (Bản small)...")
+                self.update_progress(0.1, "10%")
+                model = whisper.load_model("small")
 
-            self.log("Đang phân tích âm thanh và trích xuất lời thoại tiếng Trung...")
-            self.update_progress(0.2, "20%")
-            result = model.transcribe(
-                video_path,
-                fp16=False,
-                language="zh",
-                condition_on_previous_text=False,
-            )
-            raw_segments = result.get("segments", [])
-            valid_segments = filter_valid_segments(raw_segments)
-            total_seg = len(valid_segments)
+                self.log("Đang phân tích âm thanh và trích xuất lời thoại tiếng Trung...")
+                self.update_progress(0.2, "20%")
+                result = model.transcribe(
+                    video_path,
+                    fp16=False,
+                    language="zh",
+                    condition_on_previous_text=False,
+                )
+                valid_segments = filter_valid_segments(result.get("segments", []))
+                if not valid_segments:
+                    raise ValueError("Không tìm thấy giọng nói hoặc lời thoại tiếng Trung hợp lệ trong video này!")
+
+                state = pipeline_state.create_initial_state(video_path, work_dir, valid_segments)
+                retry_uncertain_segments(video_path, model, state, log_callback=self.log)
+                save_now()
+            else:
+                self.log(f"🔄 Phục hồi {len(state['segments'])} segment từ trạng thái đã lưu.")
+
             self.update_progress(0.4, "40%")
 
-            if total_seg == 0:
-                raise ValueError("Không tìm thấy giọng nói hoặc lời thoại tiếng Trung hợp lệ trong video này!")
-
-            # BƯỚC 2: DỊCH THUẬT ĐỘC LẬP & ĐỐI CHIẾU 1-1
+            # BƯỚC 2: DỊCH THUẬT CÓ NGỮ CẢNH & BẢO TOÀN CÂU ĐÃ DỊCH
             self.set_status("Đang dịch...")
-            self.log(f"Tìm thấy {total_seg} câu thoại hợp lệ. Đang dịch từng câu sang tiếng Việt...")
+            self.log("Đang dịch và đối chiếu từng câu (giữ nguyên các câu đã thành công)...")
 
             def on_translate_progress(done_count, total_count):
                 ratio = 0.4 + (done_count / total_count) * 0.2
                 self.update_progress(ratio, f"{int(ratio * 100)}%")
 
-            valid_segments, records = translate_segments(
-                valid_segments,
+            translate_state_segments(
+                state,
                 src="zh-cn",
                 dest="vi",
+                save_state_callback=save_now,
                 progress_callback=on_translate_progress,
                 log_callback=self.log,
             )
+            state["stage"] = "translated"
+            save_now()
 
-            translated_texts = [rec["translated"] for rec in records]
+            translated_texts = [s["translated"] for s in state["segments"]]
             with open(temp_txt, "w", encoding="utf-8") as f:
                 for line in translated_texts:
                     f.write(f"{line}\n")
 
-            self.log("✅ Đã dịch xong và xác nhận khớp 1-1 toàn bộ câu thoại.")
-
-            # BƯỚC 3: TẠO GIỌNG ĐỌC AI
+            # BƯỚC 3: TẠO GIỌNG ĐỌC (CHỈ CHẠY LẠI CÂU CHƯA CÓ MP3 HỢP LỆ)
             self.set_status("Đang tạo giọng đọc...")
             self.log(f"Đang sinh giọng đọc tiếng Việt (tốc độ {voice.format_rate(rate_percent)})...")
             self.update_progress(0.6, "60%")
@@ -449,58 +704,79 @@ class AppTranslator(ctk.CTk):
                 input_file=temp_txt,
                 output_folder=temp_voice_dir,
                 rate_percent=rate_percent,
+                skip_existing=True,
+                state=state,
+                save_state_callback=save_now,
                 log_callback=self.log,
             )
-            if tts_summary["succeeded"] == 0:
-                raise RuntimeError("Không tạo được file giọng đọc tiếng Việt nào (kiểm tra kết nối mạng).")
-            if tts_summary["failed_indices"]:
-                self.log(f"⚠️ Một số câu tạo giọng đọc thất bại: {tts_summary['failed_indices']}")
-
             self.update_progress(0.8, "80%")
 
-            # BƯỚC 4: GHÉP VIDEO (TÁI SỬ DỤNG SEGMENTS) & XUẤT SRT
+            # BƯỚC 4: KIỂM TRA CHẶN MẤT LỜI THUYẾT MINH TRƯỚC KHI XUẤT VIDEO
+            allow_missing = False
+            if tts_summary["failed_indices"]:
+                failed_str = ", ".join(str(i) for i in tts_summary["failed_indices"])
+                proceed = self.ask_yesno_blocking(
+                    "Cảnh báo thiếu giọng đọc",
+                    f"Có {len(tts_summary['failed_indices'])} câu chưa tạo được MP3 hợp lệ (câu: {failed_str}).\n\n"
+                    "Nếu tiếp tục xuất ngay, các câu này sẽ bị mất lời thuyết minh trong video.\n"
+                    "Chọn 'No' để dừng xuất và giữ nguyên dữ liệu để chạy lại sau.\n"
+                    "Chọn 'Yes' nếu bạn vẫn muốn xuất bỏ qua các câu lỗi.",
+                )
+                if not proceed:
+                    raise RuntimeError(
+                        f"Đã dừng xuất video để tránh mất lời ở các câu: {tts_summary['failed_indices']}. "
+                        "Bạn có thể bấm 'BẮT ĐẦU / TIẾP TỤC' để chỉ tạo lại các câu lỗi."
+                    )
+                allow_missing = True
+
+            # BƯỚC 5: GHÉP VIDEO & XUẤT SRT
             self.set_status("Đang ghép video...")
-            self.log("Đang trộn âm thanh và xuất video MP4 (tái sử dụng timestamp Whisper)...")
+            self.log("Đang trộn âm thanh và xuất video MP4...")
             self.update_progress(0.85, "85%")
 
             os.makedirs(self.output_dir, exist_ok=True)
             base_name = os.path.splitext(os.path.basename(video_path))[0]
             srt_dest = os.path.join(self.output_dir, f"DICH_{base_name}.srt")
+            whisper_segments = [
+                {"start": s["start"], "end": s["end"], "text": s["origin"]}
+                for s in state["segments"]
+            ]
 
-            raw_output = ghepvid.auto_voice_over(
+            mp4_path = ghepvid.auto_voice_over(
                 video_path,
-                segments=valid_segments,
+                segments=whisper_segments,
                 audio_folder=temp_voice_dir,
                 output_dir=self.output_dir,
                 bg_volume=bg_volume,
                 voice_volume=voice_volume,
+                allow_missing_audio=allow_missing,
                 log_callback=self.log,
             )
 
             self.set_status("Đang xuất kết quả...")
             self.update_progress(0.95, "95%")
-            ghepvid.write_srt_file(valid_segments, translated_texts, srt_dest)
-            self.log(f"✅ Đã xuất phụ đề SRT: {srt_dest}")
+            ghepvid.write_srt_file(whisper_segments, translated_texts, srt_dest)
+            state["stage"] = "completed"
+            save_now()
 
             self.update_progress(1.0, "100%")
             self.set_status("Hoàn thành!")
-            self.log(f"✨ THÀNH CÔNG:\n  - Video: {raw_output}\n  - Phụ đề: {srt_dest}")
             self.show_message(
                 "info",
                 "Thành công",
-                f"Đã xuất video và phụ đề SRT vào thư mục:\n{self.output_dir}",
+                f"Đã xuất video và phụ đề SRT vào thư mục:\n{self.output_dir}\n\n"
+                f"Dữ liệu trung gian được giữ lại tại:\n{work_dir}",
             )
 
         except Exception as e:
-            self.log(f"❌ LỖI HỆ THỐNG: {e}")
-            self.update_progress(0, "Lỗi!")
+            self.log(f"❌ DỪNG XỬ LÝ (Dữ liệu trung gian được bảo toàn): {e}")
+            self.update_progress(0, "Dừng / Lỗi!")
             self.set_status("Thất bại.")
-            self.show_message("error", "Lỗi thực thi", f"Phát sinh lỗi: {e}")
+            self.show_message("error", "Thông báo xử lý", f"{e}\n\nDữ liệu trung gian vẫn được giữ an toàn.")
         finally:
-            try:
-                self.cleanup_temp(temp_txt, temp_voice_dir)
-            except Exception:
-                pass
+            if state is not None:
+                report = pipeline_state.build_processing_report(state, mp4_path=mp4_path, srt_path=srt_dest)
+                self._log_processing_report(report)
             self.is_processing = False
             self.safe_ui(self._set_controls_state, True)
 

@@ -5,7 +5,8 @@
 | Đường dẫn | Vai trò | Trạng thái |
 | :--- | :--- | :--- |
 | `App_dich_vid.py` | Điểm khởi chạy chính (GUI `customtkinter`), điều phối toàn bộ pipeline dịch & lồng tiếng video | Hoạt động (phụ thuộc `ghepvid.py`) |
-| `voice.py` | Đọc `tiengviet.txt`, gọi `edge_tts` tạo `voiceover_pro/ms_cau_*.mp3` | Compile OK |
+| `voice.py` | Đọc `tiengviet.txt`/`state.json`, gọi `edge_tts` tạo `ms_cau_*.mp3`, kiểm tra giải mã MP3 và chỉ tạo lại câu lỗi | Compile OK |
+| `pipeline_state.py` | Quản lý thư mục `work/<video>/`, lưu `state.json` an toàn (atomic) và tổng hợp báo cáo | Đã tạo mới |
 | `ghepvid.py` | Khớp audio tiếng Việt vào video bằng `moviepy` với thuật toán dòng thời gian động | Compile OK (còn dead code dòng 94–144) |
 | `main.py` | Script CLI thử nghiệm: dùng Whisper `tiny` trích xuất lời thoại tiếng Trung từ `inputvid.mp4` ra `noidung_trung.txt` | Compile OK |
 | `utils.py` | Hàm tải model và dịch offline Trung → Anh → Việt bằng `argostranslate` | Compile OK, **chưa cài `argostranslate`**, chưa được sử dụng |

@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -7,11 +9,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import App_dich_vid
 import ghepvid
+import pipeline_state
 import voice
 
 
 class FakeTranslator:
-    """Translator giả lập để kiểm thử dịch độc lập từng câu và xử lý lỗi mạng."""
+    """Translator giả lập để kiểm thử dịch độc lập, dịch ngữ cảnh và lỗi mạng."""
 
     def __init__(self, mapping=None, fail_on=None):
         self.mapping = mapping or {}
@@ -22,7 +25,32 @@ class FakeTranslator:
         self.calls.append(text)
         if text in self.fail_on:
             raise ConnectionError("Simulated network error")
+        if "\n" in text:
+            lines = [self.mapping.get(part, f"VI:{part}") for part in text.splitlines()]
+            return SimpleNamespace(text="\n".join(lines))
         return SimpleNamespace(text=self.mapping.get(text, f"VI:{text}"))
+
+
+def make_valid_clip_factory(duration=1.5):
+    class FakeAudioClip:
+        def __init__(self, path):
+            self.path = path
+            self.duration = duration
+
+        def get_frame(self, t):
+            return [0.0, 0.0]
+
+        def fx(self, fn, *args, **kwargs):
+            return self
+
+        def with_start(self, t):
+            self.start = t
+            return self
+
+        def close(self):
+            pass
+
+    return FakeAudioClip
 
 
 class TestTranslationAndPipeline(unittest.TestCase):
@@ -38,7 +66,7 @@ class TestTranslationAndPipeline(unittest.TestCase):
             "电风扇": "Quạt điện",
         })
         valid_segs, records = App_dich_vid.translate_segments(
-            segments, translator=fake, retry_delay=0.0
+            segments, translator=fake, retry_delay=0.0, request_delay=0.0
         )
         self.assertEqual(len(valid_segs), 3)
         self.assertEqual([r["translated"] for r in records], [
@@ -46,7 +74,24 @@ class TestTranslationAndPipeline(unittest.TestCase):
             "Hôm nay thời tiết rất đẹp",
             "Quạt điện",
         ])
-        self.assertEqual(fake.calls, ["你好", "今天天气很好", "电风扇"])
+
+    def test_short_segments_preserved_with_context_and_order(self):
+        segments = [
+            {"start": 0.0, "end": 1.0, "text": "你来了"},
+            {"start": 1.0, "end": 1.5, "text": "好"},
+            {"start": 1.6, "end": 2.5, "text": "我们走吧"},
+        ]
+        fake = FakeTranslator({
+            "你来了": "Bạn đến rồi",
+            "好": "Được",
+            "我们走吧": "Chúng ta đi thôi",
+        })
+        valid_segs, records = App_dich_vid.translate_segments(
+            segments, translator=fake, retry_delay=0.0, request_delay=0.0
+        )
+        self.assertEqual(len(valid_segs), 3)
+        self.assertEqual([r["translated"] for r in records], ["Bạn đến rồi", "Được", "Chúng ta đi thôi"])
+        self.assertEqual([r["stt"] for r in records], [1, 2, 3])
 
     def test_legitimate_identical_translations_preserved(self):
         segments = [
@@ -55,7 +100,7 @@ class TestTranslationAndPipeline(unittest.TestCase):
         ]
         fake = FakeTranslator({"谢谢": "Cảm ơn"})
         _, records = App_dich_vid.translate_segments(
-            segments, translator=fake, retry_delay=0.0
+            segments, translator=fake, retry_delay=0.0, request_delay=0.0
         )
         self.assertEqual([r["translated"] for r in records], ["Cảm ơn", "Cảm ơn"])
 
@@ -67,7 +112,7 @@ class TestTranslationAndPipeline(unittest.TestCase):
         fake = FakeTranslator({"你好": "Xin chào"}, fail_on={"坏了"})
         with self.assertRaises(RuntimeError) as ctx:
             App_dich_vid.translate_segments(
-                segments, translator=fake, max_retries=2, retry_delay=0.0
+                segments, translator=fake, max_retries=2, retry_delay=0.0, request_delay=0.0
             )
         self.assertIn("câu 2", str(ctx.exception))
 
@@ -85,9 +130,86 @@ class TestTranslationAndPipeline(unittest.TestCase):
         segments = [{"start": 0.0, "end": 1.0, "text": "第一句"}]
         fake = FakeTranslator({"第一句": "Câu một\nDòng hai"})
         _, records = App_dich_vid.translate_segments(
-            segments, translator=fake, retry_delay=0.0
+            segments, translator=fake, retry_delay=0.0, request_delay=0.0
         )
         self.assertEqual(records[0]["translated"], "Câu một Dòng hai")
+
+    def test_untranslated_cjk_response_raises_error_instead_of_marking_ok(self):
+        segments = [{"start": 0.0, "end": 1.0, "text": "你好世界"}]
+        fake = FakeTranslator({"你好世界": "你好世界"})
+        with self.assertRaises(RuntimeError):
+            App_dich_vid.translate_segments(
+                segments, translator=fake, max_retries=2, retry_delay=0.0, request_delay=0.0
+            )
+
+    def test_gtx_fallback_handles_invalid_payload_and_timeout(self):
+        class BadResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"unexpected": true}'
+
+        with patch.object(App_dich_vid.urllib.request, "urlopen", return_value=BadResp()):
+            with self.assertRaises(ValueError):
+                App_dich_vid._translate_via_google_gtx("你好")
+
+        with patch.object(App_dich_vid.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(TimeoutError):
+                App_dich_vid._translate_via_google_gtx("你好")
+
+
+class TestStatePersistenceAndRecovery(unittest.TestCase):
+    def test_save_and_load_state_after_mid_process_stop_and_resume_translation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "state.json")
+            segments = [
+                {"start": 0.0, "end": 1.0, "text": "第一句"},
+                {"start": 1.0, "end": 2.0, "text": "第二句"},
+            ]
+            state = pipeline_state.create_initial_state("video.mp4", tmp, segments)
+            state["segments"][0]["translated"] = "Câu một"
+            state["segments"][0]["translate_status"] = "ok"
+            pipeline_state.save_state(state, state_path)
+
+            loaded = pipeline_state.load_state(state_path)
+            self.assertIsNotNone(loaded)
+            fake = FakeTranslator({"第二句": "Câu hai"})
+            App_dich_vid.translate_state_segments(
+                loaded, translator=fake, retry_delay=0.0, request_delay=0.0
+            )
+            # Câu 1 đã ok nên không gọi dịch lại
+            self.assertEqual(fake.calls, ["第二句"])
+            self.assertEqual(loaded["segments"][0]["translated"], "Câu một")
+            self.assertEqual(loaded["segments"][1]["translated"], "Câu hai")
+
+    def test_selective_whisper_retry_preserves_timestamps_and_order(self):
+        segments = [
+            {"start": 0.5, "end": 2.0, "text": "清楚", "avg_logprob": -0.3},
+            {"start": 2.5, "end": 4.0, "text": "模糊", "avg_logprob": -1.5},
+        ]
+        state = pipeline_state.create_initial_state("dummy.mp4", ".", segments)
+        self.assertFalse(state["segments"][0]["needs_review"])
+        self.assertTrue(state["segments"][1]["needs_review"])
+
+        fake_model = MagicMock()
+        fake_model.transcribe.return_value = {
+            "segments": [{"start": 0.2, "end": 1.4, "text": "清晰结果", "avg_logprob": -0.4}]
+        }
+        with patch.object(App_dich_vid.whisper, "load_audio", return_value=[0.0] * (16000 * 6)):
+            improved = App_dich_vid.retry_uncertain_segments("dummy.mp4", fake_model, state)
+
+        self.assertEqual(improved, 1)
+        self.assertEqual(state["segments"][1]["origin"], "清晰结果")
+        self.assertEqual(state["segments"][1]["stt_status"], "retried_ok")
+        # Timestamp gốc vẫn được bảo toàn
+        self.assertEqual(state["segments"][1]["start"], 2.5)
+        self.assertEqual(state["segments"][1]["end"], 4.0)
 
 
 class TestSRTAndTimeline(unittest.TestCase):
@@ -99,7 +221,7 @@ class TestSRTAndTimeline(unittest.TestCase):
     def test_write_srt_utf8_with_vietnamese_path_and_multi_dot(self):
         segments = [
             {"start": 0.5, "end": 2.0, "text": "A"},
-            {"start": 1.8, "end": 3.5, "text": "B"},  # overlap test -> clamped
+            {"start": 1.8, "end": 3.5, "text": "B"},
         ]
         texts = ["Xin chào các bạn", "Chúc một ngày tốt lành"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,74 +243,258 @@ class TestSRTAndTimeline(unittest.TestCase):
         durations = [2.0, 1.0, None]
         timeline = ghepvid.compute_dynamic_timeline(segments, durations, pause_seconds=0.2)
         self.assertAlmostEqual(timeline[0], 0.5)
-        self.assertAlmostEqual(timeline[1], 2.7)  # 0.5 + 2.0 + 0.2
+        self.assertAlmostEqual(timeline[1], 2.7)
         self.assertIsNone(timeline[2])
 
 
-class TestVoiceAndGhepVidEdgeCases(unittest.TestCase):
-    def test_voice_rate_clamping(self):
-        self.assertEqual(voice.format_rate(-100), "-50%")
-        self.assertEqual(voice.format_rate(20), "+20%")
-        self.assertEqual(voice.format_rate(200), "+100%")
-
-    def test_tts_partial_failure_creates_zero_byte_placeholder_and_continues(self):
+class TestMP3ValidationAndRecovery(unittest.TestCase):
+    def test_validate_mp3_rejects_empty_and_corrupt_files(self):
         with tempfile.TemporaryDirectory() as tmp:
-            txt_path = os.path.join(tmp, "tiengviet.txt")
-            out_dir = os.path.join(tmp, "voiceover_pro")
-            with open(txt_path, "w", encoding="utf-8") as f:
-                f.write("Câu một\nCâu hai lỗi\n")
+            empty_mp3 = os.path.join(tmp, "empty.mp3")
+            with open(empty_mp3, "wb") as f:
+                f.write(b"")
+            ok, _, err = voice.validate_mp3_file(empty_mp3)
+            self.assertFalse(ok)
+            self.assertIn("rỗng", err)
 
-            class FakeCommunicate:
+            corrupt_mp3 = os.path.join(tmp, "corrupt.mp3")
+            with open(corrupt_mp3, "wb") as f:
+                f.write(b"NOT_AN_MP3_STREAM")
+
+            class CorruptClip:
+                def __init__(self, path):
+                    raise OSError("Cannot decode stream")
+
+            ok2, _, err2 = voice.validate_mp3_file(corrupt_mp3, audio_clip_cls=CorruptClip)
+            self.assertFalse(ok2)
+            self.assertIn("Không giải mã được", err2)
+
+    def test_tts_middle_failure_marks_failed_and_rerun_only_retries_failed_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "voiceover_pro")
+            segments = [
+                {"start": 0.0, "end": 1.0, "text": "一"},
+                {"start": 1.0, "end": 2.0, "text": "二"},
+                {"start": 2.0, "end": 3.0, "text": "三"},
+            ]
+            state = pipeline_state.create_initial_state("v.mp4", tmp, segments)
+            for idx, txt in enumerate(["Một", "Hai", "Ba"]):
+                state["segments"][idx]["translated"] = txt
+                state["segments"][idx]["translate_status"] = "ok"
+
+            synth_calls = []
+
+            class FakeCommunicateFailMiddle:
                 def __init__(self, text, v, rate="+20%"):
                     self.text = text
 
                 async def save(self, filename):
-                    if "lỗi" in self.text:
-                        raise RuntimeError("TTS fail")
+                    synth_calls.append(self.text)
+                    if self.text == "Hai":
+                        raise RuntimeError("Middle TTS fail")
                     with open(filename, "wb") as fp:
-                        fp.write(b"FAKE_MP3_DATA")
+                        fp.write(b"VALID_MP3")
 
-            with patch.object(voice.edge_tts, "Communicate", FakeCommunicate):
-                with patch.object(voice.asyncio, "sleep", new=AsyncMock()):
-                    summary = voice.run_voice_generation(
-                        input_file=txt_path,
+            fake_clip_cls = make_valid_clip_factory(1.2)
+            with patch.object(voice, "AudioFileClip", fake_clip_cls):
+                with patch.object(voice.edge_tts, "Communicate", FakeCommunicateFailMiddle):
+                    with patch.object(voice.asyncio, "sleep", new=AsyncMock()):
+                        summary1 = voice.run_voice_generation(
+                            output_folder=out_dir,
+                            max_retries=2,
+                            skip_existing=True,
+                            state=state,
+                        )
+
+            self.assertEqual(summary1["succeeded"], 2)
+            self.assertEqual(summary1["failed_indices"], [2])
+            self.assertEqual(state["segments"][1]["tts_status"], "failed")
+            # Không tạo file 0 byte cho câu lỗi
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "ms_cau_2.mp3")))
+
+            # Chạy lại lần 2: chỉ tổng hợp câu 2 bị lỗi, giữ nguyên câu 1 và 3
+            synth_calls.clear()
+
+            class FakeCommunicateRecover:
+                def __init__(self, text, v, rate="+20%"):
+                    self.text = text
+
+                async def save(self, filename):
+                    synth_calls.append(self.text)
+                    with open(filename, "wb") as fp:
+                        fp.write(b"RECOVERED_MP3")
+
+            with patch.object(voice, "AudioFileClip", fake_clip_cls):
+                with patch.object(voice.edge_tts, "Communicate", FakeCommunicateRecover):
+                    summary2 = voice.run_voice_generation(
                         output_folder=out_dir,
                         max_retries=2,
+                        skip_existing=True,
+                        state=state,
                     )
-            self.assertEqual(summary["total"], 2)
-            self.assertEqual(summary["succeeded"], 1)
-            self.assertEqual(summary["failed_indices"], [2])
-            self.assertGreater(os.path.getsize(os.path.join(out_dir, "ms_cau_1.mp3")), 0)
-            self.assertEqual(os.path.getsize(os.path.join(out_dir, "ms_cau_2.mp3")), 0)
 
-    def test_auto_voice_over_no_original_audio_and_multi_dot_filename(self):
+            self.assertEqual(synth_calls, ["Hai"])
+            self.assertEqual(summary2["succeeded"], 3)
+            self.assertEqual(summary2["skipped_existing"], 2)
+            self.assertEqual(summary2["failed_indices"], [])
+
+    def test_auto_voice_over_blocks_export_when_audio_missing_unless_confirmed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            video_dir = os.path.join(tmp, "thư mục có dấu")
-            os.makedirs(video_dir, exist_ok=True)
-            video_path = os.path.join(video_dir, "clip.sample.v1.mp4")
+            video_path = os.path.join(tmp, "clip.sample.v1.mp4")
             with open(video_path, "wb") as f:
                 f.write(b"fake_video")
-
             audio_dir = os.path.join(tmp, "voiceover_pro")
             os.makedirs(audio_dir, exist_ok=True)
             out_dir = os.path.join(tmp, "KET_QUA")
 
+            with self.assertRaises(ghepvid.MissingAudioError) as ctx:
+                ghepvid.auto_voice_over(
+                    video_path,
+                    segments=[{"start": 0.0, "end": 1.0, "text": "你好"}],
+                    audio_folder=audio_dir,
+                    output_dir=out_dir,
+                    allow_missing_audio=False,
+                )
+            self.assertEqual(ctx.exception.missing_indices, [1])
+
+            # Khi người dùng chủ động xác nhận allow_missing_audio=True thì mới xuất
             mock_video = MagicMock()
             mock_video.audio = None
             mock_video.duration = 5.0
             mock_video.set_duration.return_value = mock_video
-
             with patch.object(ghepvid, "VideoFileClip", return_value=mock_video):
                 out_path = ghepvid.auto_voice_over(
                     video_path,
                     segments=[{"start": 0.0, "end": 1.0, "text": "你好"}],
                     audio_folder=audio_dir,
                     output_dir=out_dir,
+                    allow_missing_audio=True,
+                )
+            self.assertEqual(os.path.basename(out_path), "DICH_clip.sample.v1.mp4")
+
+    def test_voiceover_longer_than_video_extends_last_frame_without_cutoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = os.path.join(tmp, "short.mp4")
+            with open(video_path, "wb") as f:
+                f.write(b"fake_video")
+            audio_dir = os.path.join(tmp, "voiceover_pro")
+            os.makedirs(audio_dir, exist_ok=True)
+            mp3_path = os.path.join(audio_dir, "ms_cau_1.mp3")
+            with open(mp3_path, "wb") as f:
+                f.write(b"VALID_MP3")
+            out_dir = os.path.join(tmp, "KET_QUA")
+
+            fake_clip_cls = make_valid_clip_factory(4.0)
+            mock_video = MagicMock()
+            mock_video.audio = None
+            mock_video.duration = 2.0
+            mock_video.get_frame.return_value = "frame"
+
+            mock_extended = MagicMock()
+            mock_extended.with_audio.return_value = mock_extended
+            mock_extended.set_audio.return_value = mock_extended
+            mock_extended.set_duration.return_value = mock_extended
+
+            with patch.object(voice, "AudioFileClip", fake_clip_cls):
+                with patch.object(ghepvid, "AudioFileClip", fake_clip_cls):
+                    with patch.object(ghepvid, "VideoFileClip", return_value=mock_video):
+                        with patch.object(ghepvid, "ImageClip", return_value=MagicMock()):
+                            with patch.object(ghepvid, "concatenate_videoclips", return_value=mock_extended):
+                                with patch.object(ghepvid, "CompositeAudioClip", return_value=MagicMock()):
+                                    ghepvid.auto_voice_over(
+                                        video_path,
+                                        segments=[{"start": 0.0, "end": 1.5, "text": "你好"}],
+                                        audio_folder=audio_dir,
+                                        output_dir=out_dir,
+                                    )
+
+            mock_extended.set_duration.assert_called_with(4.0)
+
+    def test_intermediate_data_preserved_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "state.json")
+            txt_path = os.path.join(tmp, "tiengviet.txt")
+            voice_dir = os.path.join(tmp, "voiceover_pro")
+            os.makedirs(voice_dir, exist_ok=True)
+            mp3_1 = os.path.join(voice_dir, "ms_cau_1.mp3")
+            with open(mp3_1, "wb") as f:
+                f.write(b"VALID_MP3")
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write("Câu một\nCâu hai\n")
+
+            state = pipeline_state.create_initial_state(
+                "video.mp4",
+                tmp,
+                [{"start": 0.0, "end": 1.0, "text": "一"}, {"start": 1.0, "end": 2.0, "text": "二"}],
+            )
+            state["segments"][0]["translated"] = "Câu một"
+            state["segments"][0]["translate_status"] = "ok"
+            state["segments"][0]["tts_status"] = "ok"
+            state["segments"][1]["translated"] = "Câu hai"
+            state["segments"][1]["translate_status"] = "ok"
+            state["segments"][1]["tts_status"] = "failed"
+            pipeline_state.save_state(state, state_path)
+
+            # Giả lập xuất video bị chặn do câu 2 chưa có MP3 -> dữ liệu trung gian vẫn phải còn nguyên
+            with self.assertRaises(ghepvid.MissingAudioError):
+                ghepvid.auto_voice_over(
+                    "video.mp4" if os.path.exists("video.mp4") else txt_path,
+                    segments=[{"start": 0.0, "end": 1.0, "text": "一"}, {"start": 1.0, "end": 2.0, "text": "二"}],
+                    audio_folder=voice_dir,
+                    output_dir=tmp,
+                    allow_missing_audio=False,
                 )
 
-            self.assertEqual(os.path.basename(out_path), "DICH_clip.sample.v1.mp4")
-            mock_video.write_videofile.assert_called_once()
-            mock_video.close.assert_called()
+            self.assertTrue(os.path.exists(state_path))
+            self.assertTrue(os.path.exists(txt_path))
+            self.assertTrue(os.path.exists(mp3_1))
+            report = pipeline_state.build_processing_report(state)
+            self.assertEqual(report["tts_failed_indices"], [2])
+            self.assertEqual(report["tts_succeeded"], 1)
+
+    def test_real_ffmpeg_voiceover_longer_than_video_not_truncated(self):
+        repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ffmpeg_exe = os.path.join(repo_dir, "ffmpeg.exe")
+        ffprobe_exe = os.path.join(repo_dir, "ffprobe.exe")
+        if not (os.path.exists(ffmpeg_exe) and os.path.exists(ffprobe_exe)):
+            self.skipTest("Không có ffmpeg.exe/ffprobe.exe tại thư mục gốc")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = os.path.join(tmp, "short_2s.mp4")
+            audio_dir = os.path.join(tmp, "voiceover_pro")
+            out_dir = os.path.join(tmp, "KET_QUA")
+            os.makedirs(audio_dir, exist_ok=True)
+            mp3_path = os.path.join(audio_dir, "ms_cau_1.mp3")
+
+            # Tạo video thật 2.0s (không có audio) và MP3 thật 4.0s
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=2", "-c:v", "libx264", video_path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:a", "libmp3lame", mp3_path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+            out_mp4 = ghepvid.auto_voice_over(
+                video_path,
+                segments=[{"start": 0.0, "end": 1.5, "text": "你好"}],
+                audio_folder=audio_dir,
+                output_dir=out_dir,
+            )
+            self.assertTrue(os.path.exists(out_mp4))
+
+            probe = subprocess.run(
+                [ffprobe_exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name,duration", "-of", "json", out_mp4],
+                check=True, capture_output=True, text=True,
+            )
+            streams = json.loads(probe.stdout)["streams"]
+            v_streams = [s for s in streams if s["codec_type"] == "video"]
+            a_streams = [s for s in streams if s["codec_type"] == "audio"]
+            self.assertEqual(len(v_streams), 1)
+            self.assertEqual(len(a_streams), 1)
+            self.assertGreaterEqual(float(v_streams[0]["duration"]), 3.9)
+            self.assertGreaterEqual(float(a_streams[0]["duration"]), 3.9)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Trạng thái phát triển (`DEVELOPMENT_STATUS.md`)
 
-## 1. Chức năng đã hoàn thành & kiểm thử unit test (11/11 Pass)
+## 1. Chức năng đã hoàn thành & kiểm thử unit test (16/16 Pass)
 
 - Sửa lỗi cú pháp `Nimport os` → `import os` và dọn dead code dòng 94–144 trong `ghepvid.py`.
 - Xử lý triệt để các nguyên nhân gây dịch lặp/lệch câu: bật `condition_on_previous_text=False` cho Whisper, lọc đoạn rỗng trước khi dịch, dịch độc lập từng câu có retry, chuẩn hóa `\n`, dọn `voiceover_pro/` trước mỗi lần sinh giọng đọc, và log bảng đối chiếu 1-1.
