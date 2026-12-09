@@ -87,10 +87,22 @@ def retry_uncertain_segments(
             avg_lp = sum(float(s.get("avg_logprob", -2.0)) for s in sub_segs) / len(sub_segs)
 
             if combined_text and avg_lp > float(seg.get("avg_logprob", -2.0)):
-                seg["origin"] = combined_text
+                if combined_text != seg.get("origin", ""):
+                    seg["origin"] = combined_text
+                    seg["origin_fingerprint"] = pipeline_state.compute_origin_fingerprint(
+                        combined_text, seg["start"], seg["end"]
+                    )
+                    seg["translate_status"] = "pending"
+                    seg["tts_status"] = "pending"
+                    seg["tts_fingerprint"] = ""
+                    seg["audio_duration"] = 0.0
                 seg["avg_logprob"] = avg_lp
                 seg["stt_status"] = "retried_ok"
-                if avg_lp >= -1.0:
+                if (
+                    avg_lp >= -1.0
+                    and float(seg.get("no_speech_prob", 0.0)) <= 0.6
+                    and float(seg.get("compression_ratio", 1.0)) <= 2.4
+                ):
                     seg["needs_review"] = False
                 retried_ok += 1
                 emit(f"✅ Đã cải thiện nhận diện câu {idx}: '{combined_text}' (logprob={avg_lp:.2f})")
@@ -195,7 +207,7 @@ def translate_state_segments(
             continue
 
         translated_text = ""
-        # Thử dịch kèm ngữ cảnh câu trước/sau cho câu ngắn nếu giữ nguyên được cấu trúc 3 dòng
+        # Thử dịch kèm ngữ cảnh câu trước/sau cho câu ngắn nếu giữ nguyên được cấu trúc 3 dòng và không còn CJK
         if len(origin_text) <= 6 and 0 < i < total - 1:
             ctx_input = f"{segs[i - 1]['origin']}\n{origin_text}\n{segs[i + 1]['origin']}"
             try:
@@ -203,7 +215,9 @@ def translate_state_segments(
                 raw_ctx = getattr(res, "text", "") or ""
                 ctx_lines = [ln.strip() for ln in str(raw_ctx).splitlines() if ln.strip()]
                 if len(ctx_lines) == 3:
-                    translated_text = ctx_lines[1]
+                    candidate_mid = " ".join(ctx_lines[1].splitlines()).strip()
+                    if candidate_mid and not (candidate_mid == origin_text and _contains_cjk(origin_text)) and not _contains_cjk(candidate_mid):
+                        translated_text = candidate_mid
             except Exception:
                 translated_text = ""
 
@@ -416,6 +430,15 @@ class AppTranslator(ctk.CTk):
         )
         self.bg_vol_label.grid(row=2, column=2, padx=(5, 15), pady=6)
 
+        self.sync_srt_var = ctk.BooleanVar(value=True)
+        self.sync_srt_checkbox = ctk.CTkCheckBox(
+            self.settings_frame,
+            text="Đồng bộ phụ đề SRT theo thời gian phát giọng đọc thực tế",
+            variable=self.sync_srt_var,
+            font=("Segoe UI", 12),
+        )
+        self.sync_srt_checkbox.grid(row=3, column=0, columnspan=3, padx=15, pady=(4, 10), sticky="w")
+
         # 4. THANH TIẾN TRÌNH
         self.progress_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.progress_frame.grid(row=4, column=0, padx=40, pady=(6, 6), sticky="ew")
@@ -556,6 +579,7 @@ class AppTranslator(ctk.CTk):
         self.rate_slider.configure(state=state)
         self.voice_vol_slider.configure(state=state)
         self.bg_vol_slider.configure(state=state)
+        self.sync_srt_checkbox.configure(state=state)
 
     def select_video(self):
         if self.is_processing:
@@ -596,11 +620,12 @@ class AppTranslator(ctk.CTk):
         rate_percent = self.rate_var.get()
         voice_volume = self.voice_vol_var.get()
         bg_volume = self.bg_vol_var.get()
+        sync_srt = bool(self.sync_srt_var.get())
         video_path = self.selected_video
 
         threading.Thread(
             target=self.full_process_logic,
-            args=(video_path, rate_percent, voice_volume, bg_volume),
+            args=(video_path, rate_percent, voice_volume, bg_volume, sync_srt),
             daemon=True,
         ).start()
 
@@ -626,7 +651,14 @@ class AppTranslator(ctk.CTk):
         self.log(f"- Dữ liệu trung gian (được bảo toàn): {report['work_dir']}")
         self.log("=" * 55)
 
-    def full_process_logic(self, video_path: str, rate_percent: int, voice_volume: float, bg_volume: float):
+    def full_process_logic(
+        self,
+        video_path: str,
+        rate_percent: int,
+        voice_volume: float,
+        bg_volume: float,
+        sync_srt: bool = True,
+    ):
         work_dir = pipeline_state.get_video_work_dir(WORK_ROOT, video_path)
         os.makedirs(work_dir, exist_ok=True)
         state_path = os.path.join(work_dir, "state.json")
@@ -636,6 +668,7 @@ class AppTranslator(ctk.CTk):
         state = pipeline_state.load_state(state_path)
         mp4_path = ""
         srt_dest = ""
+        timeline_conflicts = []
 
         def save_now():
             if state is not None:
@@ -668,6 +701,15 @@ class AppTranslator(ctk.CTk):
                 save_now()
             else:
                 self.log(f"🔄 Phục hồi {len(state['segments'])} segment từ trạng thái đã lưu.")
+                edited_count = pipeline_state.sync_manual_tiengviet_edits(state, temp_txt)
+                if edited_count > 0:
+                    self.log(f"✏️ Đã nhận {edited_count} câu chỉnh sửa từ tiengviet.txt, sẽ tạo lại MP3 tương ứng.")
+                inv = pipeline_state.invalidate_stale_segments(state, voice.DEFAULT_VOICE, rate_percent)
+                if inv["invalidated_translations"] or inv["invalidated_tts"]:
+                    self.log(
+                        f"🔄 Vô hiệu hóa dữ liệu cũ hết hiệu lực: dịch={inv['invalidated_translations']}, TTS={inv['invalidated_tts']}"
+                    )
+                save_now()
 
             self.update_progress(0.4, "40%")
 
@@ -679,6 +721,7 @@ class AppTranslator(ctk.CTk):
                 ratio = 0.4 + (done_count / total_count) * 0.2
                 self.update_progress(ratio, f"{int(ratio * 100)}%")
 
+            had_pending_trans = any(s.get("translate_status") != "ok" for s in state["segments"])
             translate_state_segments(
                 state,
                 src="zh-cn",
@@ -691,11 +734,12 @@ class AppTranslator(ctk.CTk):
             save_now()
 
             translated_texts = [s["translated"] for s in state["segments"]]
-            with open(temp_txt, "w", encoding="utf-8") as f:
-                for line in translated_texts:
-                    f.write(f"{line}\n")
+            if not os.path.exists(temp_txt) or had_pending_trans:
+                with open(temp_txt, "w", encoding="utf-8") as f:
+                    for line in translated_texts:
+                        f.write(f"{line}\n")
 
-            # BƯỚC 3: TẠO GIỌNG ĐỌC (CHỈ CHẠY LẠI CÂU CHƯA CÓ MP3 HỢP LỆ)
+            # BƯỚC 3: TẠO GIỌNG ĐỌC (CHỈ CHẠY LẠI CÂU CHƯA ĐẠT HOẶC SAI FINGERPRINT)
             self.set_status("Đang tạo giọng đọc...")
             self.log(f"Đang sinh giọng đọc tiếng Việt (tốc độ {voice.format_rate(rate_percent)})...")
             self.update_progress(0.6, "60%")
@@ -729,9 +773,9 @@ class AppTranslator(ctk.CTk):
                     )
                 allow_missing = True
 
-            # BƯỚC 5: GHÉP VIDEO & XUẤT SRT
+            # BƯỚC 5: GHÉP VIDEO (KIỂM TRA XUNG ĐỘT TIMELINE) & XUẤT SRT
             self.set_status("Đang ghép video...")
-            self.log("Đang trộn âm thanh và xuất video MP4...")
+            self.log("Đang kiểm tra timeline và trộn âm thanh xuất video MP4...")
             self.update_progress(0.85, "85%")
 
             os.makedirs(self.output_dir, exist_ok=True)
@@ -742,30 +786,75 @@ class AppTranslator(ctk.CTk):
                 for s in state["segments"]
             ]
 
-            mp4_path = ghepvid.auto_voice_over(
-                video_path,
-                segments=whisper_segments,
-                audio_folder=temp_voice_dir,
-                output_dir=self.output_dir,
-                bg_volume=bg_volume,
-                voice_volume=voice_volume,
-                allow_missing_audio=allow_missing,
-                log_callback=self.log,
-            )
+            allow_conflicts = False
+            try:
+                mp4_path = ghepvid.auto_voice_over(
+                    video_path,
+                    segments=whisper_segments,
+                    audio_folder=temp_voice_dir,
+                    output_dir=self.output_dir,
+                    bg_volume=bg_volume,
+                    voice_volume=voice_volume,
+                    allow_missing_audio=allow_missing,
+                    allow_timeline_conflicts=False,
+                    srt_output_path=srt_dest,
+                    translated_texts=translated_texts,
+                    sync_srt_to_voice=sync_srt,
+                    log_callback=self.log,
+                )
+            except ghepvid.TimelineConflictError as tc_err:
+                timeline_conflicts = tc_err.conflicts
+                conflict_desc = "\n".join(
+                    f"- Câu {c['index']}: tràn {c['overflow_seconds']:.2f}s, trễ {c['shifted_seconds']:.2f}s"
+                    for c in timeline_conflicts[:5]
+                )
+                proceed_conflict = self.ask_yesno_blocking(
+                    "Cảnh báo xung đột thời gian (tràn / lệch dây chuyền)",
+                    f"Phát hiện {len(timeline_conflicts)} câu có thời lượng đọc dài hơn khoảng trống hoặc bị đẩy trễ:\n"
+                    f"{conflict_desc}\n\n"
+                    "Khuyến nghị: Chọn 'No' để dừng và tăng thanh trượt Tốc độ giọng đọc hoặc rút gọn câu trong tiengviet.txt.\n"
+                    "Chọn 'Yes' nếu bạn muốn tiếp tục xuất video với timeline dịch chuyển (SRT sẽ đồng bộ theo giọng đọc nếu đã bật).",
+                )
+                if not proceed_conflict:
+                    raise RuntimeError(
+                        f"Đã dừng xuất video do xung đột thời gian ở các câu {[c['index'] for c in timeline_conflicts]}. "
+                        "Hãy tăng tốc độ giọng đọc hoặc rút gọn câu trong tiengviet.txt rồi bấm 'BẮT ĐẦU / TIẾP TỤC'."
+                    )
+                allow_conflicts = True
+                mp4_path = ghepvid.auto_voice_over(
+                    video_path,
+                    segments=whisper_segments,
+                    audio_folder=temp_voice_dir,
+                    output_dir=self.output_dir,
+                    bg_volume=bg_volume,
+                    voice_volume=voice_volume,
+                    allow_missing_audio=allow_missing,
+                    allow_timeline_conflicts=True,
+                    srt_output_path=srt_dest,
+                    translated_texts=translated_texts,
+                    sync_srt_to_voice=sync_srt,
+                    log_callback=self.log,
+                )
 
             self.set_status("Đang xuất kết quả...")
             self.update_progress(0.95, "95%")
-            ghepvid.write_srt_file(whisper_segments, translated_texts, srt_dest)
-            state["stage"] = "completed"
+            self.log(f"✅ Đã xuất phụ đề SRT: {srt_dest}")
+
+            has_warnings = (
+                allow_missing
+                or allow_conflicts
+                or any(s.get("needs_review") for s in state["segments"])
+            )
+            state["stage"] = "completed_with_warnings" if has_warnings else "completed"
             save_now()
 
             self.update_progress(1.0, "100%")
-            self.set_status("Hoàn thành!")
+            self.set_status("Hoàn thành (có cảnh báo)" if has_warnings else "Hoàn thành!")
             self.show_message(
                 "info",
                 "Thành công",
                 f"Đã xuất video và phụ đề SRT vào thư mục:\n{self.output_dir}\n\n"
-                f"Dữ liệu trung gian được giữ lại tại:\n{work_dir}",
+                f"Trạng thái: {state['stage']}\nDữ liệu trung gian được giữ lại tại:\n{work_dir}",
             )
 
         except Exception as e:
@@ -775,7 +864,12 @@ class AppTranslator(ctk.CTk):
             self.show_message("error", "Thông báo xử lý", f"{e}\n\nDữ liệu trung gian vẫn được giữ an toàn.")
         finally:
             if state is not None:
-                report = pipeline_state.build_processing_report(state, mp4_path=mp4_path, srt_path=srt_dest)
+                report = pipeline_state.build_processing_report(
+                    state,
+                    mp4_path=mp4_path,
+                    srt_path=srt_dest,
+                    timeline_conflicts=timeline_conflicts,
+                )
                 self._log_processing_report(report)
             self.is_processing = False
             self.safe_ui(self._set_controls_state, True)

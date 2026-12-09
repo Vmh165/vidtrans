@@ -3,6 +3,8 @@ import os
 import edge_tts
 from moviepy.audio.io.AudioFileClip import AudioFileClip
 
+import pipeline_state
+
 DEFAULT_VOICE = "vi-VN-NamMinhNeural"
 DEFAULT_RATE_PERCENT = 20
 MIN_RATE_PERCENT = -50
@@ -29,7 +31,6 @@ def validate_mp3_file(file_path: str, audio_clip_cls=None) -> tuple[bool, float,
         duration = float(getattr(clip, "duration", 0.0) or 0.0)
         if duration <= 0.0:
             return False, 0.0, "Thời lượng âm thanh <= 0s"
-        # Thử giải mã frame đầu tiên để chắc chắn file không bị hỏng header/stream
         clip.get_frame(0)
         return True, duration, ""
     except Exception as exc:
@@ -53,7 +54,7 @@ async def generate_voice_internal(
     save_state_callback=None,
     log_callback=None,
 ):
-    """Sinh file MP3 cho từng dòng văn bản, bảo toàn file đã thành công và chỉ tạo lại câu lỗi."""
+    """Sinh file MP3 cho từng dòng văn bản, chỉ giữ file cũ nếu khớp fingerprint."""
     rate_str = format_rate(rate_percent)
     os.makedirs(output_folder, exist_ok=True)
 
@@ -78,11 +79,13 @@ async def generate_voice_internal(
         idx = i + 1
         filename = os.path.join(output_folder, f"ms_cau_{idx}.mp3")
         seg_state = state["segments"][i] if (state and i < len(state.get("segments", []))) else None
+        expected_fp = pipeline_state.compute_tts_fingerprint(text, voice, rate_percent)
 
         if not text:
             emit(f"❌ Câu {idx} rỗng, không thể tạo giọng đọc.")
             if seg_state is not None:
                 seg_state["tts_status"] = "failed"
+                seg_state["tts_fingerprint"] = ""
                 seg_state["tts_error"] = "Văn bản dịch rỗng"
                 seg_state["audio_duration"] = 0.0
                 if save_state_callback:
@@ -90,21 +93,37 @@ async def generate_voice_internal(
             failed_indices.append(idx)
             continue
 
-        # Bảo toàn MP3 hợp lệ đã tạo từ lần chạy trước
+        # Chỉ giữ lại MP3 cũ khi cả file hợp lệ lẫn fingerprint (nội dung + giọng + tốc độ) đều khớp
+        can_skip = False
         if skip_existing and os.path.exists(filename):
-            is_valid, dur, _ = validate_mp3_file(filename)
-            if is_valid:
-                succeeded += 1
-                skipped_existing += 1
-                if seg_state is not None:
-                    seg_state["tts_status"] = "ok"
-                    seg_state["tts_error"] = ""
-                    seg_state["audio_path"] = filename
-                    seg_state["audio_duration"] = dur
-                    if save_state_callback:
-                        save_state_callback()
-                emit(f"⏭️ Giữ nguyên TTS câu {idx}/{total} đã hợp lệ ({dur:.2f}s)")
-                continue
+            if seg_state is not None:
+                fp_match = (
+                    seg_state.get("tts_status") == "ok"
+                    and seg_state.get("tts_fingerprint") == expected_fp
+                )
+            else:
+                fp_match = True
+
+            if fp_match:
+                is_valid, dur, _ = validate_mp3_file(filename)
+                if is_valid:
+                    can_skip = True
+                    succeeded += 1
+                    skipped_existing += 1
+                    if seg_state is not None:
+                        seg_state["tts_status"] = "ok"
+                        seg_state["tts_fingerprint"] = expected_fp
+                        seg_state["tts_error"] = ""
+                        seg_state["audio_path"] = filename
+                        seg_state["audio_duration"] = dur
+                        if save_state_callback:
+                            save_state_callback()
+                    emit(f"⏭️ Giữ nguyên TTS câu {idx}/{total} khớp fingerprint ({dur:.2f}s)")
+            elif seg_state is not None:
+                emit(f"🔄 Câu {idx} đã thay đổi nội dung hoặc tốc độ, tạo lại MP3 mới...")
+
+        if can_skip:
+            continue
 
         last_err = ""
         for attempt in range(max_retries):
@@ -116,6 +135,7 @@ async def generate_voice_internal(
                     succeeded += 1
                     if seg_state is not None:
                         seg_state["tts_status"] = "ok"
+                        seg_state["tts_fingerprint"] = expected_fp
                         seg_state["tts_error"] = ""
                         seg_state["audio_path"] = filename
                         seg_state["audio_duration"] = dur
@@ -137,6 +157,7 @@ async def generate_voice_internal(
                     pass
             if seg_state is not None:
                 seg_state["tts_status"] = "failed"
+                seg_state["tts_fingerprint"] = ""
                 seg_state["tts_error"] = last_err
                 seg_state["audio_duration"] = 0.0
                 if save_state_callback:

@@ -406,6 +406,7 @@ class TestMP3ValidationAndRecovery(unittest.TestCase):
                                         segments=[{"start": 0.0, "end": 1.5, "text": "你好"}],
                                         audio_folder=audio_dir,
                                         output_dir=out_dir,
+                                        allow_timeline_conflicts=True,
                                     )
 
             mock_extended.set_duration.assert_called_with(4.0)
@@ -481,6 +482,7 @@ class TestMP3ValidationAndRecovery(unittest.TestCase):
                 segments=[{"start": 0.0, "end": 1.5, "text": "你好"}],
                 audio_folder=audio_dir,
                 output_dir=out_dir,
+                allow_timeline_conflicts=True,
             )
             self.assertTrue(os.path.exists(out_mp4))
 
@@ -495,6 +497,196 @@ class TestMP3ValidationAndRecovery(unittest.TestCase):
             self.assertEqual(len(a_streams), 1)
             self.assertGreaterEqual(float(v_streams[0]["duration"]), 3.9)
             self.assertGreaterEqual(float(a_streams[0]["duration"]), 3.9)
+
+
+class TestFingerprintTimelineAndSync(unittest.TestCase):
+    def test_mp3_regenerated_when_translation_or_rate_changes_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "voiceover_pro")
+            state = pipeline_state.create_initial_state(
+                "v.mp4", tmp, [{"start": 0.0, "end": 2.0, "text": "你好"}]
+            )
+            state["segments"][0]["translated"] = "Xin chào"
+            state["segments"][0]["translate_status"] = "ok"
+
+            calls = []
+
+            class FakeComm:
+                def __init__(self, text, v, rate="+20%"):
+                    calls.append((text, rate))
+
+                async def save(self, filename):
+                    with open(filename, "wb") as fp:
+                        fp.write(b"MP3_DATA")
+
+            fake_clip = make_valid_clip_factory(1.0)
+            with patch.object(voice, "AudioFileClip", fake_clip):
+                with patch.object(voice.edge_tts, "Communicate", FakeComm):
+                    s1 = voice.run_voice_generation(output_folder=out_dir, rate_percent=20, state=state)
+                    self.assertEqual(s1["skipped_existing"], 0)
+                    self.assertEqual(calls, [("Xin chào", "+20%")])
+
+                    # Đổi tốc độ sang +40% -> fingerprint khác -> phải tạo lại MP3
+                    s2 = voice.run_voice_generation(output_folder=out_dir, rate_percent=40, state=state)
+                    self.assertEqual(s2["skipped_existing"], 0)
+                    self.assertEqual(calls[-1], ("Xin chào", "+40%"))
+
+                    # Đổi nội dung dịch -> fingerprint khác -> phải tạo lại MP3
+                    state["segments"][0]["translated"] = "Chào bạn"
+                    s3 = voice.run_voice_generation(output_folder=out_dir, rate_percent=40, state=state)
+                    self.assertEqual(s3["skipped_existing"], 0)
+                    self.assertEqual(calls[-1], ("Chào bạn", "+40%"))
+
+    def test_timestamp_change_and_inconsistent_state_invalidated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = pipeline_state.create_initial_state(
+                "v.mp4", tmp, [{"start": 0.0, "end": 2.0, "text": "一"}, {"start": 2.0, "end": 4.0, "text": "二"}]
+            )
+            for s, txt in zip(state["segments"], ["Một", "Hai"]):
+                s["translated"] = txt
+                s["translate_status"] = "ok"
+                s["tts_status"] = "ok"
+                s["tts_fingerprint"] = pipeline_state.compute_tts_fingerprint(txt, voice.DEFAULT_VOICE, 20)
+
+            # Câu 1 bị thay đổi timestamp; câu 2 state báo ok nhưng thiếu file MP3
+            state["segments"][0]["end"] = 2.5
+            inv = pipeline_state.invalidate_stale_segments(state, voice.DEFAULT_VOICE, 20)
+            self.assertIn(1, inv["invalidated_translations"])
+            self.assertIn(1, inv["invalidated_tts"])
+            self.assertIn(2, inv["invalidated_tts"])
+            self.assertEqual(state["segments"][0]["translate_status"], "pending")
+            self.assertEqual(state["segments"][1]["tts_status"], "pending")
+
+    def test_manual_tiengviet_edits_preserved_and_invalidate_only_edited_tts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_path = os.path.join(tmp, "tiengviet.txt")
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write("Một\nHai đã sửa\n")
+
+            state = pipeline_state.create_initial_state(
+                "v.mp4", tmp, [{"start": 0.0, "end": 1.0, "text": "一"}, {"start": 1.0, "end": 2.0, "text": "二"}]
+            )
+            state["segments"][0]["translated"] = "Một"
+            state["segments"][0]["translate_status"] = "ok"
+            state["segments"][0]["tts_status"] = "ok"
+            state["segments"][1]["translated"] = "Hai"
+            state["segments"][1]["translate_status"] = "ok"
+            state["segments"][1]["tts_status"] = "ok"
+
+            edited = pipeline_state.sync_manual_tiengviet_edits(state, txt_path)
+            self.assertEqual(edited, 1)
+            self.assertEqual(state["segments"][0]["tts_status"], "ok")
+            self.assertEqual(state["segments"][1]["translated"], "Hai đã sửa")
+            self.assertEqual(state["segments"][1]["tts_status"], "pending")
+
+    def test_timeline_conflict_and_overlap_detection(self):
+        segments = [
+            {"start": 0.0, "end": 1.5, "text": "一"},
+            {"start": 1.2, "end": 2.5, "text": "二"},  # chồng lấn + bị đẩy trễ bởi câu 1
+        ]
+        analysis = ghepvid.analyze_timeline_conflicts(segments, [3.0, 1.0], pause_seconds=0.2)
+        self.assertTrue(analysis["has_conflicts"])
+        self.assertEqual(analysis["entries"][1]["actual_start"], 3.2)
+        self.assertTrue(analysis["entries"][1]["overlaps_prev"])
+        self.assertAlmostEqual(analysis["entries"][1]["shifted_seconds"], 2.0)
+
+    def test_whisper_retry_invalidates_translation_and_keeps_no_speech_review(self):
+        segments = [{"start": 1.0, "end": 3.0, "text": "旧", "avg_logprob": -1.4, "no_speech_prob": 0.75}]
+        state = pipeline_state.create_initial_state("dummy.mp4", ".", segments)
+        state["segments"][0]["translated"] = "Cũ"
+        state["segments"][0]["translate_status"] = "ok"
+        state["segments"][0]["tts_status"] = "ok"
+
+        fake_model = MagicMock()
+        fake_model.transcribe.return_value = {
+            "segments": [{"start": 0.1, "end": 1.5, "text": "新内容", "avg_logprob": -0.4}]
+        }
+        with patch.object(App_dich_vid.whisper, "load_audio", return_value=[0.0] * (16000 * 5)):
+            improved = App_dich_vid.retry_uncertain_segments("dummy.mp4", fake_model, state)
+
+        self.assertEqual(improved, 1)
+        self.assertEqual(state["segments"][0]["origin"], "新内容")
+        self.assertEqual(state["segments"][0]["translate_status"], "pending")
+        self.assertEqual(state["segments"][0]["tts_status"], "pending")
+        # Vẫn giữ needs_review vì no_speech_prob=0.75 > 0.6
+        self.assertTrue(state["segments"][0]["needs_review"])
+
+    def test_context_translation_rejects_cjk_and_falls_back(self):
+        segments = [
+            {"start": 0.0, "end": 1.0, "text": "你来了"},
+            {"start": 1.0, "end": 1.5, "text": "好"},
+            {"start": 1.6, "end": 2.5, "text": "走吧"},
+        ]
+
+        class CjkContextTranslator:
+            def translate(self, text, src="zh-cn", dest="vi"):
+                if "\n" in text:
+                    return SimpleNamespace(text="Bạn đến rồi\n好\nĐi thôi")
+                return SimpleNamespace(text={"你来了": "Bạn đến rồi", "好": "Được", "走吧": "Đi thôi"}[text])
+
+        _, records = App_dich_vid.translate_segments(
+            segments, translator=CjkContextTranslator(), retry_delay=0.0, request_delay=0.0
+        )
+        self.assertEqual([r["translated"] for r in records], ["Bạn đến rồi", "Được", "Đi thôi"])
+
+    def test_real_ffmpeg_audio_and_synced_srt_integration(self):
+        repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ffmpeg_exe = os.path.join(repo_dir, "ffmpeg.exe")
+        ffprobe_exe = os.path.join(repo_dir, "ffprobe.exe")
+        if not (os.path.exists(ffmpeg_exe) and os.path.exists(ffprobe_exe)):
+            self.skipTest("Không có ffmpeg.exe/ffprobe.exe tại thư mục gốc")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = os.path.join(tmp, "sample_6s.mp4")
+            audio_dir = os.path.join(tmp, "voiceover_pro")
+            out_dir = os.path.join(tmp, "KET_QUA")
+            srt_path = os.path.join(out_dir, "DICH_sample_6s.srt")
+            os.makedirs(audio_dir, exist_ok=True)
+
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=6", "-c:v", "libx264", video_path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libmp3lame", os.path.join(audio_dir, "ms_cau_1.mp3")],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "sine=frequency=520:duration=1.5", "-c:a", "libmp3lame", os.path.join(audio_dir, "ms_cau_2.mp3")],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+            segs = [
+                {"start": 0.0, "end": 1.5, "text": "一"},
+                {"start": 1.8, "end": 3.5, "text": "二"},
+            ]
+            # Với allow_timeline_conflicts=False phải chặn và báo xung đột
+            with self.assertRaises(ghepvid.TimelineConflictError):
+                ghepvid.auto_voice_over(
+                    video_path,
+                    segments=segs,
+                    audio_folder=audio_dir,
+                    output_dir=out_dir,
+                    allow_timeline_conflicts=False,
+                )
+
+            # Với allow_timeline_conflicts=True & sync_srt_to_voice=True -> SRT khớp timeline thực tế
+            out_mp4 = ghepvid.auto_voice_over(
+                video_path,
+                segments=segs,
+                audio_folder=audio_dir,
+                output_dir=out_dir,
+                allow_timeline_conflicts=True,
+                srt_output_path=srt_path,
+                translated_texts=["Câu một", "Câu hai"],
+                sync_srt_to_voice=True,
+            )
+            self.assertTrue(os.path.exists(out_mp4))
+            self.assertTrue(os.path.exists(srt_path))
+            with open(srt_path, "r", encoding="utf-8") as f:
+                srt_content = f.read()
+            # Câu 2 bị đẩy sang >= 3.2s do câu 1 dài ~3.05s + 0.2s nghỉ
+            self.assertIn("00:00:03,", srt_content)
 
 
 if __name__ == "__main__":

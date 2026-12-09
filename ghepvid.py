@@ -26,6 +26,15 @@ class MissingAudioError(RuntimeError):
         self.missing_indices = missing_indices
 
 
+class TimelineConflictError(RuntimeError):
+    """Lỗi khi thời lượng TTS tràn hoặc làm dịch chuyển dây chuyền các câu sau."""
+
+    def __init__(self, message: str, conflicts: list, analysis: dict = None):
+        super().__init__(message)
+        self.conflicts = conflicts
+        self.analysis = analysis or {}
+
+
 def clamp_float(value: float, min_val: float, max_val: float) -> float:
     return max(min_val, min(max_val, float(value)))
 
@@ -42,24 +51,31 @@ def format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def build_srt_content(segments: list, translated_texts: list) -> str:
-    """Tạo nội dung chuẩn SRT từ danh sách segments của Whisper và bản dịch tương ứng."""
+def build_srt_content(segments: list, translated_texts: list, actual_timings: list = None) -> str:
+    """Tạo nội dung chuẩn SRT theo timestamp gốc hoặc đồng bộ theo timeline giọng đọc."""
     if len(segments) != len(translated_texts):
         raise ValueError(
             f"Số lượng segments ({len(segments)}) không khớp số câu dịch ({len(translated_texts)})."
         )
+    if actual_timings is not None and len(actual_timings) != len(segments):
+        raise ValueError("Số lượng actual_timings không khớp số lượng segments.")
 
     blocks = []
     prev_end = 0.0
     srt_index = 0
 
-    for seg, raw_text in zip(segments, translated_texts):
+    for i, (seg, raw_text) in enumerate(zip(segments, translated_texts)):
         text = " ".join(str(raw_text).splitlines()).strip()
         if not text:
             continue
 
-        start = max(0.0, float(seg.get("start", 0.0)))
-        end = float(seg.get("end", start + 0.5))
+        if actual_timings is not None and actual_timings[i] is not None:
+            timing = actual_timings[i]
+            start = max(0.0, float(timing.get("actual_start", seg.get("start", 0.0))))
+            end = float(timing.get("actual_end", seg.get("end", start + 0.5)))
+        else:
+            start = max(0.0, float(seg.get("start", 0.0)))
+            end = float(seg.get("end", start + 0.5))
 
         if start < prev_end:
             start = prev_end
@@ -77,9 +93,14 @@ def build_srt_content(segments: list, translated_texts: list) -> str:
     return "\n".join(blocks)
 
 
-def write_srt_file(segments: list, translated_texts: list, output_srt_path: str) -> str:
+def write_srt_file(
+    segments: list,
+    translated_texts: list,
+    output_srt_path: str,
+    actual_timings: list = None,
+) -> str:
     """Ghi file phụ đề .srt mã hóa UTF-8."""
-    content = build_srt_content(segments, translated_texts)
+    content = build_srt_content(segments, translated_texts, actual_timings=actual_timings)
     parent = os.path.dirname(os.path.abspath(output_srt_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -88,23 +109,79 @@ def write_srt_file(segments: list, translated_texts: list, output_srt_path: str)
     return output_srt_path
 
 
+def analyze_timeline_conflicts(segments: list, durations: list, pause_seconds: float = 0.2) -> dict:
+    """Phân tích timeline thực tế, phát hiện câu đọc tràn thời lượng, chồng lấn và dịch chuyển dây chuyền."""
+    entries = []
+    conflicts = []
+    current_timeline = 0.0
+    prev_orig_end = 0.0
+
+    for i, (seg, dur) in enumerate(zip(segments, durations)):
+        idx = i + 1
+        orig_start = max(0.0, float(seg.get("start", 0.0)))
+        orig_end = max(orig_start, float(seg.get("end", orig_start)))
+        overlaps_prev = i > 0 and orig_start < (prev_orig_end - 0.05)
+
+        if dur is not None and dur > 0:
+            actual_start = max(orig_start, current_timeline)
+            actual_end = actual_start + float(dur)
+            shifted_seconds = max(0.0, actual_start - orig_start)
+
+            next_start = (
+                float(segments[i + 1].get("start", orig_end))
+                if i + 1 < len(segments)
+                else orig_end
+            )
+            allowed_end = max(orig_end, next_start)
+            overflow_seconds = max(0.0, actual_end - allowed_end)
+
+            entry = {
+                "index": idx,
+                "orig_start": orig_start,
+                "orig_end": orig_end,
+                "actual_start": actual_start,
+                "actual_end": actual_end,
+                "duration": float(dur),
+                "shifted_seconds": round(shifted_seconds, 3),
+                "overflow_seconds": round(overflow_seconds, 3),
+                "overlaps_prev": overlaps_prev,
+            }
+            entries.append(entry)
+            current_timeline = actual_end + pause_seconds
+
+            if shifted_seconds > 0.05 or overflow_seconds > 0.5 or overlaps_prev:
+                conflicts.append(entry)
+        else:
+            entry = {
+                "index": idx,
+                "orig_start": orig_start,
+                "orig_end": orig_end,
+                "actual_start": orig_start,
+                "actual_end": orig_end,
+                "duration": 0.0,
+                "shifted_seconds": 0.0,
+                "overflow_seconds": 0.0,
+                "overlaps_prev": overlaps_prev,
+            }
+            entries.append(entry)
+            current_timeline = max(current_timeline, orig_end)
+
+        prev_orig_end = orig_end
+
+    return {
+        "entries": entries,
+        "conflicts": conflicts,
+        "has_conflicts": bool(conflicts),
+    }
+
+
 def compute_dynamic_timeline(segments: list, durations: list, pause_seconds: float = 0.2) -> list:
     """Tính mốc start_time thực tế cho từng đoạn voice để tránh đọc đè nhau."""
-    timeline = []
-    current_timeline = 0.0
-
-    for seg, dur in zip(segments, durations):
-        seg_start = float(seg.get("start", 0.0))
-        seg_end = float(seg.get("end", seg_start))
-        if dur is not None and dur > 0:
-            start_time = max(seg_start, current_timeline)
-            timeline.append(start_time)
-            current_timeline = start_time + float(dur) + pause_seconds
-        else:
-            timeline.append(None)
-            current_timeline = max(current_timeline, seg_end)
-
-    return timeline
+    analysis = analyze_timeline_conflicts(segments, durations, pause_seconds=pause_seconds)
+    return [
+        entry["actual_start"] if entry["duration"] > 0 else None
+        for entry in analysis["entries"]
+    ]
 
 
 def validate_segments_audio(segments: list, audio_folder: str, audio_clip_cls=None) -> tuple[dict, list]:
@@ -130,9 +207,13 @@ def auto_voice_over(
     bg_volume: float = DEFAULT_BG_VOLUME,
     voice_volume: float = DEFAULT_VOICE_VOLUME,
     allow_missing_audio: bool = False,
+    allow_timeline_conflicts: bool = False,
+    srt_output_path: str = None,
+    translated_texts: list = None,
+    sync_srt_to_voice: bool = True,
     log_callback=None,
 ):
-    """Ghép giọng đọc tiếng Việt vào video gốc, chặn mất lời nếu chưa xác nhận bỏ qua."""
+    """Ghép giọng đọc tiếng Việt vào video gốc, kiểm tra tách biệt MP3 và timeline."""
     def emit(msg: str):
         if log_callback:
             log_callback(msg)
@@ -171,12 +252,24 @@ def auto_voice_over(
     if not segments:
         raise ValueError("Không có phân đoạn lời thoại (segments) hợp lệ để ghép video.")
 
+    # Bước A: Kiểm tra tính hợp lệ của MP3 (tách biệt với timeline)
     valid_durations, invalid_details = validate_segments_audio(segments, audio_folder)
     if invalid_details and not allow_missing_audio:
         bad_indices = [d["index"] for d in invalid_details]
         raise MissingAudioError(
             f"Dừng xuất video: còn {len(bad_indices)} câu thiếu hoặc lỗi MP3 ({bad_indices}).",
             missing_indices=bad_indices,
+        )
+
+    # Bước B: Phân tích timeline & phát hiện tràn/chồng lấn/dịch chuyển dây chuyền
+    ordered_durations = [valid_durations.get(i + 1) for i in range(len(segments))]
+    timeline_analysis = analyze_timeline_conflicts(segments, ordered_durations)
+    if timeline_analysis["has_conflicts"] and not allow_timeline_conflicts:
+        conflict_indices = [c["index"] for c in timeline_analysis["conflicts"]]
+        raise TimelineConflictError(
+            f"Phát hiện {len(conflict_indices)} câu bị tràn thời lượng hoặc dịch chuyển timeline ({conflict_indices}).",
+            conflicts=timeline_analysis["conflicts"],
+            analysis=timeline_analysis,
         )
 
     emit("--- 2. Đang xử lý video & âm thanh... ---")
@@ -198,26 +291,22 @@ def auto_voice_over(
         elif video.audio is None:
             emit("ℹ️ Video gốc không có luồng âm thanh.")
 
-        emit("--- 3. Đang khớp từng đoạn voice theo dòng thời gian động... ---")
-        current_timeline = 0.0
+        emit("--- 3. Đang khớp từng đoạn voice theo timeline đã xác định... ---")
         max_voice_end = 0.0
 
-        for i, seg in enumerate(segments):
-            idx = i + 1
+        for entry in timeline_analysis["entries"]:
+            idx = entry["index"]
             audio_path = os.path.join(audio_folder, f"ms_cau_{idx}.mp3")
-            seg_start = float(seg.get("start", 0.0))
-            seg_end = float(seg.get("end", seg_start))
 
             if idx not in valid_durations:
                 emit(f"⚠️ Bỏ qua câu {idx} theo xác nhận người dùng (MP3 không hợp lệ).")
-                current_timeline = max(current_timeline, seg_end)
                 continue
 
             voice_clip = AudioFileClip(audio_path)
             if voice_volume != 1.0:
                 voice_clip = voice_clip.fx(afx.volumex, voice_volume)
 
-            start_time = max(seg_start, current_timeline)
+            start_time = entry["actual_start"]
             try:
                 voice_clip = voice_clip.with_start(start_time)
             except AttributeError:
@@ -226,16 +315,14 @@ def auto_voice_over(
             opened_voice_clips.append(voice_clip)
             audio_clips.append(voice_clip)
             emit(
-                f"✅ Khớp câu {idx}: Gốc {seg_start:.2f}s -> Phát {start_time:.2f}s (Dài {voice_clip.duration:.2f}s)"
+                f"✅ Khớp câu {idx}: Gốc {entry['orig_start']:.2f}s -> Phát {start_time:.2f}s (Dài {voice_clip.duration:.2f}s)"
             )
             max_voice_end = max(max_voice_end, start_time + voice_clip.duration)
-            current_timeline = start_time + voice_clip.duration + 0.2
 
         emit(f"--- 4. Đang xuất video: {video_output} ---")
         base_video_clip = video
         orig_duration = float(getattr(video, "duration", 0.0) or 0.0)
 
-        # Không cắt cụt giọng đọc ở cuối video nếu thuyết minh dài hơn thời lượng gốc
         if max_voice_end > orig_duration and orig_duration > 0:
             extra_sec = max_voice_end - orig_duration + 0.2
             emit(f"ℹ️ Kéo dài khung hình cuối thêm {extra_sec:.2f}s để không cắt giọng đọc.")
@@ -267,6 +354,10 @@ def auto_voice_over(
             remove_temp=True,
             logger=None,
         )
+
+        if srt_output_path and translated_texts is not None:
+            timings = timeline_analysis["entries"] if sync_srt_to_voice else None
+            write_srt_file(segments, translated_texts, srt_output_path, actual_timings=timings)
 
         emit(f"✨ XUẤT VIDEO THÀNH CÔNG: {video_output}")
         return video_output
