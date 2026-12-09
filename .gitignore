@@ -1,0 +1,51 @@
+# === Bảo mật & Biến môi trường ===
+.env
+.env.*
+*.key
+*.pem
+secrets.*
+credentials.json
+
+# === Môi trường ảo & Cache Python ===
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# === Build & Đóng gói (.exe) ===
+build/
+dist/
+
+# === FFmpeg & File thực thi dung lượng lớn (vượt giới hạn 100MB của GitHub) ===
+ffmpeg.exe
+ffprobe.exe
+ffmpeg-*/
+*.exe
+
+# === Video, Âm thanh, Thư mục đầu ra & File tạm ===
+KET_QUA/
+ttbt/
+voiceover_pro/
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.mp3
+*.m4a
+*.wav
+tiengviet.txt
+noidung_trung.txt
+sub_vi.srt
+temp-audio.m4a
+
+# === IDE & Hệ điều hành ===
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# === Log đồng bộ ===
+auto_sync.log

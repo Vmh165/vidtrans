@@ -1,0 +1,8 @@
+customtkinter==5.2.2
+openai-whisper==20250625
+googletrans==3.1.0a0
+edge-tts==7.2.8
+moviepy==1.0.3
+pyinstaller==6.20.0
+# Tùy chọn (chỉ dùng cho module dịch offline utils.py, chưa được tích hợp vào App_dich_vid.py):
+# argostranslate
